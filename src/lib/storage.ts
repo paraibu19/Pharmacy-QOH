@@ -1,29 +1,26 @@
 
 
-function getCookie(name: string): string | null {
+// Purge any oversized legacy cookies that cause Google Cloud Run 400 Bad Request
+export function purgeOversizedStorageCookies(): void {
+  if (typeof document === 'undefined') return;
   try {
-    const value = `; ${document.cookie}`;
-    const parts = value.split(`; ${name}=`);
-    if (parts.length === 2) return parts.pop()?.split(';').shift() || null;
-  } catch (e) {}
-  return null;
-}
-
-function setCookie(name: string, value: string, days = 7): void {
-  try {
-    const expires = new Date(Date.now() + days * 864e5).toUTCString();
-    // Use both Lax and None to handle sandbox or direct access contexts gracefully
-    document.cookie = `${name}=${value}; expires=${expires}; path=/; SameSite=None; Secure`;
-  } catch (e) {}
-}
-
-function eraseCookie(name: string): void {
-  try {
-    document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/; SameSite=None; Secure`;
+    const cookies = document.cookie.split(';');
+    for (const c of cookies) {
+      const name = c.split('=')[0]?.trim();
+      if (name && (name.startsWith('storage_backup_') || name.startsWith('session_backup_') || name.length > 50)) {
+        document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/; SameSite=None; Secure`;
+        document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/; SameSite=Lax`;
+        document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;`;
+      }
+    }
   } catch (e) {}
 }
 
-// Safe localStorage wrapper for Safari and other browsers with strict privacy settings
+if (typeof window !== 'undefined') {
+  purgeOversizedStorageCookies();
+}
+
+// Safe localStorage wrapper with memory fallback (never write large data to cookies!)
 export const storage = {
   isAvailable(): boolean {
     try {
@@ -43,9 +40,6 @@ export const storage = {
     } catch (e) {
       console.warn('localStorage is not available:', e);
     }
-    // Try cookie backup
-    const cookieVal = getCookie(`storage_backup_${key}`);
-    if (cookieVal !== null) return cookieVal;
     
     return (window as any).__mem_storage?.[key] || null;
   },
@@ -56,8 +50,6 @@ export const storage = {
     } catch (e) {
       console.warn('localStorage is not available:', e);
     }
-    // Write cookie backup
-    setCookie(`storage_backup_${key}`, value);
     
     if (!(window as any).__mem_storage) (window as any).__mem_storage = {};
     (window as any).__mem_storage[key] = value;
@@ -69,8 +61,6 @@ export const storage = {
     } catch (e) {
       console.warn('localStorage is not available:', e);
     }
-    // Erase cookie backup
-    eraseCookie(`storage_backup_${key}`);
     
     if ((window as any).__mem_storage) delete (window as any).__mem_storage[key];
   }
@@ -96,9 +86,6 @@ export const sessionStorage = {
     } catch (e) {
       console.warn('sessionStorage is not available:', e);
     }
-    // Try cookie backup
-    const cookieVal = getCookie(`session_backup_${key}`);
-    if (cookieVal !== null) return cookieVal;
     
     return (window as any).__mem_session_storage?.[key] || null;
   },
@@ -109,9 +96,6 @@ export const sessionStorage = {
     } catch (e) {
       console.warn('sessionStorage is not available:', e);
     }
-    try {
-      document.cookie = `session_backup_${key}=${value}; path=/; SameSite=None; Secure`;
-    } catch (e) {}
     
     if (!(window as any).__mem_session_storage) (window as any).__mem_session_storage = {};
     (window as any).__mem_session_storage[key] = value;
@@ -123,9 +107,6 @@ export const sessionStorage = {
     } catch (e) {
       console.warn('sessionStorage is not available:', e);
     }
-    try {
-      document.cookie = `session_backup_${key}=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/; SameSite=None; Secure`;
-    } catch (e) {}
     
     if ((window as any).__mem_session_storage) delete (window as any).__mem_session_storage[key];
   }
