@@ -40,8 +40,13 @@ import {
   limit,
   orderBy,
   startAfter,
-  waitForPendingWrites
+  waitForPendingWrites,
+  setLogLevel,
+  terminate
 } from 'firebase/firestore';
+
+// Suppress benign internal SDK warnings (e.g. Node gRPC idle stream disconnects) while preserving errors
+setLogLevel('error');
 
 const FieldValue = {
   serverTimestamp: () => serverTimestamp()
@@ -93,6 +98,18 @@ class ClientFirestoreAdapter {
 
   batch() {
     return new WriteBatchAdapter(this.db);
+  }
+
+  async terminate() {
+    if (this.db) {
+      const dbToClose = this.db;
+      this.db = null;
+      try {
+        await terminate(dbToClose);
+      } catch (e) {
+        // Ignore termination errors if already closed
+      }
+    }
   }
 }
 
@@ -296,11 +313,32 @@ dotenv.config();
 let adminDb: any = null;
 let lastInitAttemptTime = 0;
 let consecutiveInitFailures = 0;
+let quotaCooldownUntil = 0;
+
+function isServerQuotaError(err: any): boolean {
+  const errMsg = (err?.message || String(err || '')).toLowerCase();
+  const code = String(err?.code || '').toLowerCase();
+  return (
+    errMsg.includes('quota') ||
+    errMsg.includes('exhausted') ||
+    errMsg.includes('resource_exhausted') ||
+    errMsg.includes('over-quota') ||
+    errMsg.includes('free daily read units') ||
+    code === 'resource-exhausted'
+  );
+}
 
 function tryInitializeAdminDb(force: boolean = false) {
   if (adminDb && !force) return;
 
   const now = Date.now();
+  if (force) {
+    quotaCooldownUntil = 0;
+    consecutiveInitFailures = 0;
+  } else if (now < quotaCooldownUntil) {
+    return;
+  }
+
   const baseDelay = 10000; // 10 seconds
   const maxDelay = 300000; // 5 minutes
   const retryDelay = Math.min(baseDelay * Math.pow(2, consecutiveInitFailures), maxDelay);
@@ -320,12 +358,14 @@ function tryInitializeAdminDb(force: boolean = false) {
       // Asynchronously trigger sync and setup listeners
       syncAllFromFirestoreAtStartup()
         .then(() => {
-          consecutiveInitFailures = 0;
-          setupFirestoreListeners();
+          if (adminDb) {
+            consecutiveInitFailures = 0;
+            setupFirestoreListeners();
+          }
         })
         .catch(err => {
           consecutiveInitFailures++;
-          console.error('[Firebase Client Sync] Delayed startup sync failed:', err.message);
+          console.warn('[Firebase Client Sync] Delayed startup sync failed:', err.message);
         });
     } else {
       console.warn('[Firebase Client Sync] No configuration file found yet. Running in local-only fallback.');
@@ -690,14 +730,13 @@ function parseFirestoreDoc(doc: any): any {
 function handleAdminDbError(err: any, context: string) {
   const errMsg = err.message || String(err);
   const lowerMsg = errMsg.toLowerCase();
+  const quotaErr = isServerQuotaError(err);
   
   const isFallbackTrigger = (
     errMsg.includes('PERMISSION_DENIED') || 
     errMsg.includes('insufficient permissions') || 
-    lowerMsg.includes('quota') || 
-    lowerMsg.includes('exhausted') || 
+    quotaErr ||
     (lowerMsg.includes('limit') && !lowerMsg.includes('128.00 mib') && !lowerMsg.includes('payload size') && !lowerMsg.includes('query failed')) || 
-    lowerMsg.includes('over-quota') ||
     lowerMsg.includes('unavailable') ||
     errMsg.includes(' 7 ') ||
     errMsg.startsWith('7 ') ||
@@ -707,10 +746,17 @@ function handleAdminDbError(err: any, context: string) {
   
   if (isFallbackTrigger) {
     consecutiveInitFailures++;
+    if (quotaErr) {
+      quotaCooldownUntil = Date.now() + 60 * 60 * 1000; // 60-minute cooldown before auto-retrying Firestore (manual Reconnect bypasses immediately)
+    }
     if (adminDb) {
-      console.warn(`[Firebase Sync Fallback] Server credentials, quota, or service state triggered fallback (${context}). Gracefully disabling live server-side Firestore sync and using local filesystem storage fallback.`);
+      console.log(`[Firebase Sync Fallback] Server credentials, quota, or service state triggered fallback (${context}). Gracefully disabling live server-side Firestore sync and using local filesystem storage fallback.`);
+      const prevDb = adminDb;
       adminDb = null;
       cleanupFirestoreListeners();
+      if (typeof prevDb.terminate === 'function') {
+        prevDb.terminate().catch(() => {});
+      }
     }
   } else {
     console.error(`[Firebase Sync] Failed: ${context}:`, errMsg);
@@ -891,7 +937,7 @@ async function syncSettingsFromFirestore(): Promise<any> {
       return localSettings;
     }
   } catch (err: any) {
-    console.error('[Firebase Settings Sync] Error syncing settings from Firestore:', err.message);
+    handleAdminDbError(err, 'sync settings');
     if (fs.existsSync(SETTINGS_FILE)) {
       return JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
     }
@@ -909,7 +955,7 @@ async function saveSettingsToFirestore(settings: any): Promise<void> {
   try {
     await adminDb.collection('system').doc('settings').set(settings);
   } catch (err: any) {
-    console.error('[Firebase Settings Sync] Error saving settings to Firestore:', err.message);
+    handleAdminDbError(err, 'save settings');
   }
 }
 
@@ -963,14 +1009,18 @@ async function updateSystemMetadataInFirestore(): Promise<void> {
   notifyClients('metadata', metaPayload);
 
   if (adminDb) {
+    const dbAdapter = adminDb;
     firestoreWriteQueue.enqueue(async () => {
-      await adminDb.collection('system').doc('metadata').set({
+      if (!dbAdapter || adminDb !== dbAdapter || !dbAdapter.db) return;
+      await dbAdapter.collection('system').doc('metadata').set({
         lastDataUpdate: new Date(),
         updatedBy: 'server'
       }, { merge: true });
-      await waitForPendingWrites(adminDb.db);
+      if (dbAdapter.db) {
+        await waitForPendingWrites(dbAdapter.db);
+      }
     }).catch((err: any) => {
-      console.error('[Firebase Admin] Failed to update global metadata:', err.message);
+      handleAdminDbError(err, 'update global metadata');
     });
   }
 }
@@ -1011,7 +1061,7 @@ async function syncUploadedFilesFromFirestore(): Promise<any> {
       }
     }
   } catch (err: any) {
-    console.error('[Firebase Admin Sync] Failed to sync uploaded files:', err.message);
+    handleAdminDbError(err, 'sync uploaded files');
   }
   if (fs.existsSync(UPLOADED_FILES_FILE)) {
     return JSON.parse(fs.readFileSync(UPLOADED_FILES_FILE, 'utf8'));
@@ -1047,11 +1097,15 @@ function logUploadedFiles(filenames: string[], recordCount: number, addedCount: 
     
     // Also sync to firestore if adminDb is configured
     if (adminDb) {
+      const dbAdapter = adminDb;
       firestoreWriteQueue.enqueue(async () => {
-        await adminDb.collection('system').doc('uploaded_files').set({ files: list });
-        await waitForPendingWrites(adminDb.db);
+        if (!dbAdapter || adminDb !== dbAdapter || !dbAdapter.db) return;
+        await dbAdapter.collection('system').doc('uploaded_files').set({ files: list });
+        if (dbAdapter.db) {
+          await waitForPendingWrites(dbAdapter.db);
+        }
       }).catch((err: any) => {
-        console.error('[Firebase Admin] Failed to sync uploaded files list:', err.message);
+        handleAdminDbError(err, 'sync uploaded files list');
       });
     }
   } catch (err: any) {
@@ -1124,7 +1178,7 @@ async function saveMismatchesBulkToFirestore(items: any[]): Promise<void> {
       await batch.commit();
     }
   } catch (err: any) {
-    console.error('[Firebase Sync] Failed chunk-save mismatches to Firestore:', err.message);
+    handleAdminDbError(err, 'bulk-save mismatches');
   }
 }
 
@@ -1457,11 +1511,20 @@ async function syncWorkloadRecordsFromFirestore(): Promise<any[]> {
     console.log(`[Firebase Workload Sync] Fetching workload chunks explicitly by ID to bypass 128MB query limits...`);
     
     const allDocData: any[] = [];
+    // Probe chunk_0 first (1 read) before fetching larger batches
+    const firstSnap = await adminDb.collection('workload_records').doc('chunk_0').get();
+    if (!firstSnap.exists) {
+      console.log('[Firebase Workload Sync] No workload chunks found in Firestore.');
+      return [];
+    }
+    allDocData.push({ id: firstSnap.id, data: firstSnap.data() });
+
     let hasMore = true;
-    let currentChunkIdx = 0;
-    const batchSize = 100;
+    let currentChunkIdx = 1;
+    const batchSize = 25;
     
     while (hasMore) {
+      if (!adminDb) return [];
       const promises: Promise<any>[] = [];
       for (let i = 0; i < batchSize; i++) {
         const chunkId = `chunk_${currentChunkIdx + i}`;
@@ -1656,20 +1719,39 @@ async function syncAllFromFirestoreAtStartup() {
     console.log('[Firebase Startup Sync] Firestore admin database not active. Skipping startup pull.');
     return;
   }
-  console.log('[Firebase Startup Sync] Loading persistent data sequentially from Firestore...');
+  console.log('[Firebase Startup Sync] Probing Firestore availability and syncing core startup records...');
   try {
-    await syncSettingsFromFirestore().catch(e => console.error('Startup settings sync failed:', e.message));
-    await syncMedicationsFromFirestore().catch(e => console.error('Startup medications sync failed:', e.message));
-    await syncAuditsFromFirestore().catch(e => console.error('Startup audits sync failed:', e.message));
-    await syncEntryMistakesDbFromFirestore().catch(e => console.error('Startup parameters DB sync failed:', e.message));
-    await syncApplicationStorageFromFirestore().catch(e => console.error('Startup application storage sync failed:', e.message));
-    await syncSystemMetadataFromFirestore().catch(e => console.error('Startup system metadata sync failed:', e.message));
-    await syncRostersFromFirestore().catch(e => console.error('Startup rosters sync failed:', e.message));
-    await syncWorkloadRecordsFromFirestore().catch(e => console.error('Startup workload records sync failed:', e.message));
-    await syncUploadedFilesFromFirestore().catch(e => console.error('Startup uploaded files sync failed:', e.message));
-    console.log('[Firebase Startup Sync] All persistent data loaded successfully!');
+    // 1. Lightweight 1-doc probe first so quota/unavailable projects fail immediately on 1 read
+    await syncSystemMetadataFromFirestore().catch(e => handleAdminDbError(e, 'startup metadata probe'));
+    if (!adminDb) {
+      console.warn('[Firebase Startup Sync] Halting sync after metadata probe because Firestore fallback was triggered.');
+      return;
+    }
+
+    // 2. Sync small singleton docs not covered by collection onSnapshot listeners;
+    // collection caches (medications, audits, entry_mistakes_configs, application_storage, rosters)
+    // are hydrated automatically when setupFirestoreListeners() receives their initial snapshots,
+    // avoiding duplicate full-collection reads on every startup.
+    const steps: Array<[string, () => Promise<any>]> = [
+      ['settings', syncSettingsFromFirestore],
+      ['uploaded files', syncUploadedFilesFromFirestore]
+    ];
+
+    const hasLocalWorkload = fs.existsSync(WORKLOAD_RECORDS_FILE) && fs.statSync(WORKLOAD_RECORDS_FILE).size > 10;
+    if (!hasLocalWorkload) {
+      steps.push(['workload records', syncWorkloadRecordsFromFirestore]);
+    }
+
+    for (const [label, fn] of steps) {
+      if (!adminDb) {
+        console.warn(`[Firebase Startup Sync] Halting remaining sync before '${label}' because Firestore fallback was triggered.`);
+        break;
+      }
+      await fn().catch(e => handleAdminDbError(e, `startup ${label} sync`));
+    }
+    console.log('[Firebase Startup Sync] Startup sync sequence finished.');
   } catch (err: any) {
-    console.error('[Firebase Startup Sync] Error during startup fetch:', err.message);
+    handleAdminDbError(err, 'startup fetch');
   }
 }
 
@@ -1714,10 +1796,10 @@ function setupFirestoreListeners() {
     const errMsg = err.message || String(err);
     console.warn(`[Firebase Admin Sync] Listener error received for ${context}:`, errMsg);
 
-    // Check if we should fall back completely (e.g. permission denied)
+    // Check if we should fall back completely (e.g. permission denied or quota exhausted)
     const isFatal = errMsg.includes('PERMISSION_DENIED') || 
                     errMsg.includes('insufficient permissions') || 
-                    errMsg.toLowerCase().includes('over-quota');
+                    isServerQuotaError(err);
 
     if (isFatal) {
       handleAdminDbError(err, context);
@@ -2467,10 +2549,12 @@ app.get('/api/system/metadata', async (req, res) => {
       tryInitializeAdminDb();
     }
     
+    const quotaExceeded = Date.now() < quotaCooldownUntil;
     let payload: any = {
       lastDataUpdate: new Date().toISOString(),
       isMesaieedHidden: false,
       firebaseActive: adminDb !== null,
+      quotaExceeded,
       realtimeListening: isRealtimeListeningActive
     };
 
@@ -2480,6 +2564,7 @@ app.get('/api/system/metadata', async (req, res) => {
         ...payload,
         ...data,
         firebaseActive: adminDb !== null,
+        quotaExceeded,
         realtimeListening: isRealtimeListeningActive
       };
     }
@@ -2503,13 +2588,17 @@ app.post('/api/system/metadata/settings', async (req, res) => {
     fs.writeFileSync(METADATA_SYNC_FILE, JSON.stringify(currentPayload, null, 2));
     
     if (adminDb) {
+      const dbAdapter = adminDb;
       firestoreWriteQueue.enqueue(async () => {
-        await adminDb.collection('system').doc('metadata').set({
+        if (!dbAdapter || adminDb !== dbAdapter || !dbAdapter.db) return;
+        await dbAdapter.collection('system').doc('metadata').set({
           isMesaieedHidden: !!isMesaieedHidden,
           lastSettingUpdate: new Date()
         }, { merge: true });
-        await waitForPendingWrites(adminDb.db);
-      }).catch((err: any) => console.error(err));
+        if (dbAdapter.db) {
+          await waitForPendingWrites(dbAdapter.db);
+        }
+      }).catch((err: any) => handleAdminDbError(err, 'update metadata settings'));
     }
     
     notifyClients('metadata', currentPayload);
@@ -2527,11 +2616,20 @@ app.post('/api/system/reconnect-db', async (req, res) => {
       return res.status(400).json({ success: false, error: 'No Firebase configuration found. Please set up Firebase first.' });
     }
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    quotaCooldownUntil = 0;
+    consecutiveInitFailures = 0;
+    if (adminDb && typeof adminDb.terminate === 'function') {
+      cleanupFirestoreListeners();
+      await adminDb.terminate().catch(() => {});
+    }
     adminDb = new ClientFirestoreAdapter(config);
     console.log(`[Firebase Client Sync] Manual reconnect triggered. Initialized for project: ${config.projectId}`);
     
     // Asynchronously pull and sync
     await syncAllFromFirestoreAtStartup();
+    if (!adminDb) {
+      return res.status(503).json({ success: false, error: 'Firestore quota exceeded or unavailable. Staying in local mode.' });
+    }
     setupFirestoreListeners();
     
     res.json({ success: true, message: 'Successfully reconnected and synchronized with Cloud Firestore.' });
@@ -3070,12 +3168,16 @@ app.post('/api/workload-records/reset', async (req, res) => {
     
     if (adminDb) {
       // Run in background to prevent request timeout during large database resets
-      resetWorkloadRecordsInFirestore().catch(err => console.error(err));
+      resetWorkloadRecordsInFirestore().catch(err => handleAdminDbError(err, 'reset workload records'));
+      const dbAdapter = adminDb;
       firestoreWriteQueue.enqueue(async () => {
-        await adminDb.collection('system').doc('uploaded_files').set({ files: [] });
-        await waitForPendingWrites(adminDb.db);
+        if (!dbAdapter || adminDb !== dbAdapter || !dbAdapter.db) return;
+        await dbAdapter.collection('system').doc('uploaded_files').set({ files: [] });
+        if (dbAdapter.db) {
+          await waitForPendingWrites(dbAdapter.db);
+        }
       }).catch((err: any) => {
-        console.error('[Firebase Reset Error] Failed to reset uploaded files in Firestore:', err.message);
+        handleAdminDbError(err, 'reset uploaded files list');
       });
     }
     
@@ -3435,10 +3537,14 @@ app.post('/api/application-storage/delete', async (req, res) => {
 
       if (adminDb) {
         const idToDelete = itemToDelete.id || `${itemToDelete.mrnOrganization || ''}_${itemToDelete.actionDateTime || ''}_${itemToDelete.itemNumber || ''}`.replace(/[^a-zA-Z0-9_\-]/g, '_');
+        const dbAdapter = adminDb;
         firestoreWriteQueue.enqueue(async () => {
-          await adminDb.collection('application_storage').doc(idToDelete).delete();
-          await waitForPendingWrites(adminDb.db);
-        }).catch(err => console.error(err));
+          if (!dbAdapter || adminDb !== dbAdapter || !dbAdapter.db) return;
+          await dbAdapter.collection('application_storage').doc(idToDelete).delete();
+          if (dbAdapter.db) {
+            await waitForPendingWrites(dbAdapter.db);
+          }
+        }).catch(err => handleAdminDbError(err, 'delete application storage item'));
       }
 
       updateSystemMetadataInFirestore().catch(err => console.error(err));
@@ -4089,16 +4195,18 @@ async function startServer() {
   // Run startup sync to fetch persistent Firestore state down into local cache asynchronously so it never blocks the server from listening
   syncAllFromFirestoreAtStartup()
     .then(async () => {
-      // Setup real-time Firestore listeners after initial sync completes
-      setupFirestoreListeners();
+      if (adminDb) {
+        // Setup real-time Firestore listeners only if initial sync did not trigger fallback
+        setupFirestoreListeners();
+      }
       // Automatically clean and deduplicate stored workload records on startup
       await deduplicateWorkloadRecords().catch(err => console.error('[Startup Deduplication Error]:', err.message));
     })
     .catch(async err => {
-      console.error('[Firebase Startup Sync Init] Failed to run startup fetch:', err.message);
-      // Ensure listeners are still set up even if startup fetch fails
-      setupFirestoreListeners();
-      // Automatically clean and deduplicate stored workload records on startup even on sync failure
+      console.warn('[Firebase Startup Sync Init] Startup fetch encountered an issue:', err.message);
+      if (adminDb) {
+        setupFirestoreListeners();
+      }
       await deduplicateWorkloadRecords().catch(err => console.error('[Startup Deduplication Error]:', err.message));
     });
 

@@ -19,7 +19,7 @@ import {
   Inbox,
   UserCheck
 } from 'lucide-react';
-import { db } from '../lib/firebase';
+import { db, isLocalFallbackActive, isFallbackFirestoreError, isQuotaExceededError, activateLocalFallback, ensureCloudAvailabilityChecked } from '../lib/firebase';
 import { collection, onSnapshot } from 'firebase/firestore';
 
 interface StoredMistake {
@@ -72,6 +72,7 @@ export default function ApplicationStorage() {
   const [isProcessingAction, setIsProcessingAction] = useState(false);
 
   useEffect(() => {
+    let isDisposed = false;
     let unsubscribe: (() => void) | undefined = undefined;
 
     // Always fetch initial items via REST API
@@ -108,8 +109,20 @@ export default function ApplicationStorage() {
     };
     window.addEventListener('sync-update', handleSyncUpdate);
 
-    // Also listen to Firestore client-side if available
-    if (db) {
+    const stopFirestore = () => {
+      if (unsubscribe) {
+        try { unsubscribe(); } catch {}
+        unsubscribe = undefined;
+      }
+    };
+    window.addEventListener('firestore-fallback-activated', stopFirestore);
+
+    // Also listen to Firestore client-side if available and verified active
+    const startFirestoreListener = async () => {
+      if (!db || isLocalFallbackActive()) return;
+      const cloudAvailable = await ensureCloudAvailabilityChecked();
+      if (isDisposed || !cloudAvailable || !db || isLocalFallbackActive()) return;
+
       try {
         const colRef = collection(db, 'application_storage');
         unsubscribe = onSnapshot(colRef, (snapshot) => {
@@ -137,17 +150,23 @@ export default function ApplicationStorage() {
           setItems(loaded);
         }, (error) => {
           console.warn("Firestore onSnapshot error on application_storage, relying on SSE/REST API:", error);
+          if (isFallbackFirestoreError(error)) {
+            activateLocalFallback('application_storage_fallback', isQuotaExceededError(error));
+            stopFirestore();
+          }
         });
       } catch (err) {
         console.warn("Firestore subscription failed, relying on SSE/REST API:", err);
       }
-    }
+    };
+
+    startFirestoreListener();
 
     return () => {
+      isDisposed = true;
       window.removeEventListener('sync-update', handleSyncUpdate);
-      if (unsubscribe) {
-        unsubscribe();
-      }
+      window.removeEventListener('firestore-fallback-activated', stopFirestore);
+      stopFirestore();
     };
   }, []);
 

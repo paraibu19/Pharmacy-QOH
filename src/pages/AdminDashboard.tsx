@@ -27,7 +27,7 @@ import { useSystemMetadata } from '../lib/useSystemMetadata';
 import BrandGenericReportModal from '../components/BrandGenericReportModal';
 import OracleQohModal from '../components/OracleQohModal';
 
-import { db, auth } from '../lib/firebase';
+import { db, auth, isLocalFallbackActive, isFallbackFirestoreError, isQuotaExceededError, activateLocalFallback, ensureCloudAvailabilityChecked } from '../lib/firebase';
 import { signInAnonymously } from 'firebase/auth';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 
@@ -848,11 +848,21 @@ export default function AdminDashboard() {
     try {
       // 1. Fetch Medications
       let medsList: Medication[] = [];
-      if (db) {
-        const snap = await getDocs(collection(db, 'medications'));
-        snap.forEach(docSnap => {
-          medsList.push({ id: docSnap.id, ...docSnap.data() } as Medication);
-        });
+      const cloudAvailable = await ensureCloudAvailabilityChecked();
+      if (cloudAvailable && db && !isLocalFallbackActive()) {
+        try {
+          const snap = await getDocs(collection(db, 'medications'));
+          snap.forEach(docSnap => {
+            medsList.push({ id: docSnap.id, ...docSnap.data() } as Medication);
+          });
+        } catch (err) {
+          if (isFallbackFirestoreError(err)) {
+            activateLocalFallback('admin_export_meds_fallback', isQuotaExceededError(err));
+            medsList = await sharedDb.getMedications();
+          } else {
+            throw err;
+          }
+        }
       } else {
         medsList = await sharedDb.getMedications();
       }
@@ -862,11 +872,20 @@ export default function AdminDashboard() {
 
       // 2. Fetch Audits
       let auditsList: any[] = [];
-      if (db) {
-        const snap = await getDocs(collection(db, 'inventory_audits'));
-        snap.forEach(docSnap => {
-          auditsList.push({ id: docSnap.id, ...docSnap.data() });
-        });
+      if (cloudAvailable && db && !isLocalFallbackActive()) {
+        try {
+          const snap = await getDocs(collection(db, 'inventory_audits'));
+          snap.forEach(docSnap => {
+            auditsList.push({ id: docSnap.id, ...docSnap.data() });
+          });
+        } catch (err) {
+          if (isFallbackFirestoreError(err)) {
+            activateLocalFallback('admin_export_audits_fallback', isQuotaExceededError(err));
+            auditsList = await sharedDb.getAudits();
+          } else {
+            throw err;
+          }
+        }
       } else {
         auditsList = await sharedDb.getAudits();
       }
@@ -1143,7 +1162,8 @@ export default function AdminDashboard() {
 
     try {
       // Direct fresh fetch to avoid any stale state closures
-      if (db) {
+      const cloudAvailable = await ensureCloudAvailabilityChecked();
+      if (cloudAvailable && db && !isLocalFallbackActive()) {
         const snapshot = await getDocs(collection(db, 'medications'));
         const cloudMeds: Medication[] = [];
         snapshot.forEach(docSnap => {
@@ -1154,8 +1174,15 @@ export default function AdminDashboard() {
         targetMeds = await sharedDb.getMedications();
       }
     } catch (e) {
-      console.warn("Failed to fetch medications directly for scan:", e);
-      targetMeds = allMedications || [];
+      if (isFallbackFirestoreError(e)) {
+        activateLocalFallback('admin_expiration_scan_fallback', isQuotaExceededError(e));
+      }
+      console.warn("Failed to fetch medications directly for scan, using local fallback:", e);
+      try {
+        targetMeds = await sharedDb.getMedications();
+      } catch {
+        targetMeds = allMedications || [];
+      }
     }
 
     const tempReportList: any[] = [];
@@ -2305,15 +2332,19 @@ export default function AdminDashboard() {
         // Fetch up-to-date medications to correctly check for missing translations
         let latestMeds: Medication[] = [];
         try {
-          if (!db) {
+          const cloudAvailable = await ensureCloudAvailabilityChecked();
+          if (!cloudAvailable || !db || isLocalFallbackActive()) {
             latestMeds = await sharedDb.getMedications();
           } else {
             const snap = await getDocs(query(collection(db, 'medications')));
             latestMeds = snap.docs.map(doc => ({ id: doc.id, ...doc.data() })) as any[];
           }
         } catch (err) {
-          console.warn('Failed to fetch latest medications for translation count:', err);
-          latestMeds = [];
+          if (isFallbackFirestoreError(err)) {
+            activateLocalFallback('admin_import_check_fallback', isQuotaExceededError(err));
+          }
+          console.warn('Failed to fetch latest medications for translation count, trying local server:', err);
+          latestMeds = await sharedDb.getMedications().catch(() => []);
         }
 
         // Check untranslated count amongst the locations that were imported
@@ -2657,7 +2688,8 @@ export default function AdminDashboard() {
 
     let targetMeds: Medication[] = [];
     try {
-      if (db) {
+      const cloudAvailable = await ensureCloudAvailabilityChecked();
+      if (cloudAvailable && db && !isLocalFallbackActive()) {
         const snapshot = await getDocs(collection(db, 'medications'));
         const cloudMeds: Medication[] = [];
         snapshot.forEach(docSnap => {
@@ -2668,8 +2700,15 @@ export default function AdminDashboard() {
         targetMeds = await sharedDb.getMedications();
       }
     } catch (e) {
-      console.warn("Failed to fetch medications directly for translation:", e);
-      targetMeds = allMedications || [];
+      if (isFallbackFirestoreError(e)) {
+        activateLocalFallback('admin_translate_fetch_fallback', isQuotaExceededError(e));
+      }
+      console.warn("Failed to fetch medications directly for translation, using local fallback:", e);
+      try {
+        targetMeds = await sharedDb.getMedications();
+      } catch {
+        targetMeds = allMedications || [];
+      }
     }
     
     // Filter items that need translation (have English or Arabic text but missing any of the target language translations)

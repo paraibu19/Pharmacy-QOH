@@ -3,7 +3,7 @@ import {
   serverTimestamp, writeBatch, query, where, getDocs, getDoc, setDoc,
   waitForPendingWrites
 } from 'firebase/firestore';
-import { db, auth, handleFirestoreError, OperationType } from './firebase';
+import { db, auth, handleFirestoreError, OperationType, isLocalFallbackActive, isFallbackFirestoreError, activateLocalFallback, isQuotaExceededError } from './firebase';
 
 class FirestoreWriteQueue {
   private promise: Promise<any> = Promise.resolve();
@@ -28,6 +28,7 @@ const firestoreWriteQueue = new FirestoreWriteQueue();
 
 async function queuedAddDoc(colRef: any, data: any) {
   return firestoreWriteQueue.enqueue(async () => {
+    if (!db || isLocalFallbackActive()) throw new Error('Firestore unavailable: local fallback active');
     const res = await addDoc(colRef, data);
     await waitForPendingWrites(db);
     return res;
@@ -36,6 +37,7 @@ async function queuedAddDoc(colRef: any, data: any) {
 
 async function queuedUpdateDoc(docRef: any, data: any) {
   return firestoreWriteQueue.enqueue(async () => {
+    if (!db || isLocalFallbackActive()) throw new Error('Firestore unavailable: local fallback active');
     await updateDoc(docRef, data);
     await waitForPendingWrites(db);
   });
@@ -43,6 +45,7 @@ async function queuedUpdateDoc(docRef: any, data: any) {
 
 async function queuedDeleteDoc(docRef: any) {
   return firestoreWriteQueue.enqueue(async () => {
+    if (!db || isLocalFallbackActive()) throw new Error('Firestore unavailable: local fallback active');
     await deleteDoc(docRef);
     await waitForPendingWrites(db);
   });
@@ -50,6 +53,7 @@ async function queuedDeleteDoc(docRef: any) {
 
 async function queuedSetDoc(docRef: any, data: any, options?: any) {
   return firestoreWriteQueue.enqueue(async () => {
+    if (!db || isLocalFallbackActive()) throw new Error('Firestore unavailable: local fallback active');
     if (options) {
       await setDoc(docRef, data, options);
     } else {
@@ -61,6 +65,7 @@ async function queuedSetDoc(docRef: any, data: any, options?: any) {
 
 async function queuedCommit(batch: any) {
   return firestoreWriteQueue.enqueue(async () => {
+    if (!db || isLocalFallbackActive()) throw new Error('Firestore unavailable: local fallback active');
     await batch.commit();
     await waitForPendingWrites(db);
   });
@@ -165,7 +170,7 @@ export const medicationOps = {
     const rearranged = rearrangeMedicationExpiries(med);
     const dataToSave = rearranged ? { ...med, ...rearranged } : med;
 
-    if (!db) {
+    if (!db || isLocalFallbackActive()) {
       return sharedDb.addMedication(dataToSave);
     }
     const path = 'medications';
@@ -191,6 +196,10 @@ export const medicationOps = {
       await systemOps.syncGlobalMetadata();
       return result;
     } catch (error) {
+      if (isFallbackFirestoreError(error)) {
+        handleFirestoreError(error, OperationType.CREATE, path);
+        return sharedDb.addMedication(dataToSave);
+      }
       handleFirestoreError(error, OperationType.CREATE, path);
     }
   },
@@ -199,7 +208,7 @@ export const medicationOps = {
     const rearranged = rearrangeMedicationExpiries(data);
     const dataToSave = rearranged ? { ...data, ...rearranged } : data;
 
-    if (!db) {
+    if (!db || isLocalFallbackActive()) {
       return sharedDb.updateMedication(id, dataToSave);
     }
     const path = `medications/${id}`;
@@ -212,17 +221,25 @@ export const medicationOps = {
       if (!skipSync) await systemOps.syncGlobalMetadata();
       return result;
     } catch (error) {
+      if (isFallbackFirestoreError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, path);
+        return sharedDb.updateMedication(id, dataToSave);
+      }
       handleFirestoreError(error, OperationType.UPDATE, path);
     }
   },
 
   async bulkUpdate(updates: { id: string; data: Partial<Medication> }[]) {
-    if (!db) {
+    const runSharedBulkUpdate = async () => {
       for (const u of updates) {
         const rearranged = rearrangeMedicationExpiries(u.data);
         const dataToSave = rearranged ? { ...u.data, ...rearranged } : u.data;
         await sharedDb.updateMedication(u.id, dataToSave);
       }
+    };
+
+    if (!db || isLocalFallbackActive()) {
+      await runSharedBulkUpdate();
       return;
     }
 
@@ -256,12 +273,17 @@ export const medicationOps = {
       }
       await systemOps.syncGlobalMetadata();
     } catch (error) {
+      if (isFallbackFirestoreError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, 'medications/bulk');
+        await runSharedBulkUpdate();
+        return;
+      }
       handleFirestoreError(error, OperationType.UPDATE, 'medications/bulk');
     }
   },
 
   async delete(id: string) {
-    if (!db) {
+    if (!db || isLocalFallbackActive()) {
       return sharedDb.deleteMedication(id);
     }
     const path = `medications/${id}`;
@@ -270,6 +292,10 @@ export const medicationOps = {
       await systemOps.syncGlobalMetadata();
       return result;
     } catch (error) {
+      if (isFallbackFirestoreError(error)) {
+        handleFirestoreError(error, OperationType.DELETE, path);
+        return sharedDb.deleteMedication(id);
+      }
       handleFirestoreError(error, OperationType.DELETE, path);
     }
   },
@@ -279,15 +305,19 @@ export const medicationOps = {
     options: { photoStrategy: 'keep' | 'remove' } = { photoStrategy: 'keep' },
     onProgress?: (progress: { current: number; total: number; stage: string }) => void
   ) {
-    if (!db) {
+    const runSharedBulkAdd = async () => {
       if (onProgress) {
         onProgress({ current: 50, total: 100, stage: 'Importing data (Local storage / Api)...' });
       }
-      const res = await sharedDb.bulkAdd(meds);
+      const res = await sharedDb.bulkAdd(meds, options);
       if (onProgress) {
         onProgress({ current: 100, total: 100, stage: 'Data successfully recorded!' });
       }
       return res;
+    };
+
+    if (!db || isLocalFallbackActive()) {
+      return runSharedBulkAdd();
     }
 
     if (meds.length === 0) return;
@@ -445,6 +475,10 @@ export const medicationOps = {
       }
       await systemOps.syncGlobalMetadata();
     } catch (error) {
+      if (isFallbackFirestoreError(error)) {
+        handleFirestoreError(error, OperationType.WRITE, 'medications/bulk');
+        return runSharedBulkAdd();
+      }
       handleFirestoreError(error, OperationType.WRITE, 'medications/bulk');
     }
   }
@@ -468,7 +502,7 @@ export const auditOps = {
 
     const timestampStr = correctionTimestamp || defaultTimestamp;
 
-    if (!db) {
+    const runSharedAudit = async () => {
       await sharedDb.updateMedication(medId, { qoh: physicalCount });
       return sharedDb.addAudit({
         itemCode,
@@ -480,6 +514,10 @@ export const auditOps = {
         auditedBy,
         correctionTimestamp: timestampStr,
       });
+    };
+
+    if (!db || isLocalFallbackActive()) {
+      return runSharedAudit();
     }
 
     const batch = writeBatch(db);
@@ -510,6 +548,10 @@ export const auditOps = {
       await queuedCommit(batch);
       await systemOps.syncGlobalMetadata();
     } catch (error) {
+      if (isFallbackFirestoreError(error)) {
+        handleFirestoreError(error, OperationType.WRITE, 'audit_reconciliation');
+        return runSharedAudit();
+      }
       handleFirestoreError(error, OperationType.WRITE, 'audit_reconciliation');
     }
   }
@@ -517,7 +559,7 @@ export const auditOps = {
 
 export const systemOps = {
   async syncGlobalMetadata() {
-    if (!db) return;
+    if (!db || isLocalFallbackActive()) return;
     try {
       const metaRef = doc(db, 'system', 'metadata');
       await queuedSetDoc(metaRef, {
@@ -532,7 +574,7 @@ export const systemOps = {
   },
 
   async resetAll() {
-    if (!db) {
+    if (!db || isLocalFallbackActive()) {
       return sharedDb.reset();
     }
 
@@ -568,6 +610,10 @@ export const systemOps = {
       }
       await systemOps.syncGlobalMetadata();
     } catch (error) {
+      if (isFallbackFirestoreError(error)) {
+        handleFirestoreError(error, OperationType.DELETE, 'system/reset');
+        return sharedDb.reset();
+      }
       handleFirestoreError(error, OperationType.DELETE, 'system/reset');
     }
   }
@@ -576,7 +622,7 @@ export const systemOps = {
 export const technicianAuthOps = {
   async getPassword(portal: 'pharmacist' | 'order'): Promise<string> {
     const defaultPass = portal === 'pharmacist' ? 'pharmacist123' : 'order123';
-    if (!db) return defaultPass;
+    if (!db || isLocalFallbackActive()) return defaultPass;
     
     try {
       const docRef = doc(db, 'settings', `${portal}_portal`);
@@ -585,26 +631,31 @@ export const technicianAuthOps = {
       if (!docSnap.exists()) {
         // Initialize with default if not exists
         try {
-          await queuedUpdateDoc(docRef, { password: defaultPass, updatedAt: serverTimestamp() }).catch(async (e) => {
-             // If update fails because it doesn't exist, try set
+          await queuedUpdateDoc(docRef, { password: defaultPass, updatedAt: serverTimestamp() }).catch(async () => {
+             if (!db || isLocalFallbackActive()) return;
              const batch = writeBatch(db);
              batch.set(docRef, { password: defaultPass, updatedAt: serverTimestamp() });
              await queuedCommit(batch);
           });
-        } catch (e) {
+        } catch {
           console.warn(`Could not initialize ${portal} password in Firestore, using default.`);
         }
         return defaultPass;
       }
       return docSnap.data().password;
     } catch (error) {
-      console.error(`Error getting ${portal} password:`, error);
+      if (isFallbackFirestoreError(error)) {
+        activateLocalFallback(`tech_auth_get_${portal}`, isQuotaExceededError(error));
+        console.warn(`Using default ${portal} password during local fallback.`);
+      } else {
+        console.warn(`Error getting ${portal} password, using default:`, error);
+      }
       return defaultPass;
     }
   },
 
   async updatePassword(portal: 'pharmacist' | 'order', newPassword: string): Promise<void> {
-    if (!db) return;
+    if (!db || isLocalFallbackActive()) return;
     const path = `settings/${portal}_portal`;
     try {
       await queuedUpdateDoc(doc(db, 'settings', `${portal}_portal`), {
@@ -639,7 +690,7 @@ export async function getTranslationHash(text: string): Promise<string> {
 
 export const translationCacheOps = {
   async getTranslations(texts: string[]): Promise<Record<string, any>> {
-    if (!db) {
+    const loadFromServerCache = async () => {
       try {
         const res = await fetch(`/api/translation_cache?t=${Date.now()}`);
         const serverCache = await res.json();
@@ -655,6 +706,10 @@ export const translationCacheOps = {
         console.warn('Failed to fetch translation cache from server:', err);
         return {};
       }
+    };
+
+    if (!db || isLocalFallbackActive()) {
+      return loadFromServerCache();
     }
 
     const result: Record<string, any> = {};
@@ -698,7 +753,11 @@ export const translationCacheOps = {
         }
       }
     } catch (err) {
-      console.warn('Firestore translation cache read failed:', err);
+      console.warn('Firestore translation cache read failed, using server cache:', err);
+      if (isFallbackFirestoreError(err)) {
+        activateLocalFallback('translation_cache_read_fallback', isQuotaExceededError(err));
+      }
+      return loadFromServerCache();
     }
 
     return result;
@@ -725,7 +784,7 @@ export const translationCacheOps = {
       console.warn('Failed to write translation cache to server:', err);
     }
 
-    if (!db) {
+    if (!db || isLocalFallbackActive()) {
       return;
     }
 
@@ -758,6 +817,9 @@ export const translationCacheOps = {
       }
     } catch (err) {
       console.warn('Firestore translation cache write failed:', err);
+      if (isFallbackFirestoreError(err)) {
+        activateLocalFallback('translation_cache_write_fallback', isQuotaExceededError(err));
+      }
     }
   }
 };

@@ -118,7 +118,7 @@ export function safeReload(reason: string): void {
     const now = Date.now();
     const lastReload = Number(sessionStorage.getItem('last_auto_reload_time') || 0);
     if (now - lastReload < 15000) {
-      console.error(`[Safeguard] Prevented rapid reload loop for: ${reason}. Last reload was ${(now - lastReload)/1000}s ago.`);
+      console.warn(`[Safeguard] Prevented rapid reload loop for: ${reason}. Last reload was ${(now - lastReload)/1000}s ago.`);
       return;
     }
     sessionStorage.setItem('last_auto_reload_time', String(now));

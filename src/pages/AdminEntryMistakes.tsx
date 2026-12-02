@@ -28,7 +28,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { useMedications } from '../hooks/useMedications';
 import { Medication } from '../types';
 import { sessionStorage } from '../lib/storage';
-import { db } from '../lib/firebase';
+import { db, isLocalFallbackActive, isFallbackFirestoreError, isQuotaExceededError, activateLocalFallback, ensureCloudAvailabilityChecked } from '../lib/firebase';
 import { collection, onSnapshot } from 'firebase/firestore';
 
 // Types representing the database schema
@@ -509,6 +509,7 @@ export default function AdminEntryMistakes() {
       fetchSavedWorkload();
     }
     
+    let isDisposed = false;
     let unsubscribe: (() => void) | undefined = undefined;
 
     // Always set up SSE sync listener
@@ -556,8 +557,20 @@ export default function AdminEntryMistakes() {
     };
     window.addEventListener('sync-update', handleSyncUpdate);
 
-    // Also listen to Firestore client-side if available
-    if (db) {
+    const stopFirestore = () => {
+      if (unsubscribe) {
+        try { unsubscribe(); } catch {}
+        unsubscribe = undefined;
+      }
+    };
+    window.addEventListener('firestore-fallback-activated', stopFirestore);
+
+    // Also listen to Firestore client-side if available and verified active
+    const startFirestoreListener = async () => {
+      if (!db || isLocalFallbackActive()) return;
+      const cloudAvailable = await ensureCloudAvailabilityChecked();
+      if (isDisposed || !cloudAvailable || !db || isLocalFallbackActive()) return;
+
       try {
         const colRef = collection(db, 'application_storage');
         unsubscribe = onSnapshot(colRef, (snapshot) => {
@@ -585,17 +598,23 @@ export default function AdminEntryMistakes() {
           setSavedStorageItems(loaded);
         }, (error) => {
           console.warn("Firestore onSnapshot error on application_storage mapping:", error);
+          if (isFallbackFirestoreError(error)) {
+            activateLocalFallback('entry_mistakes_storage_fallback', isQuotaExceededError(error));
+            stopFirestore();
+          }
         });
       } catch (err) {
         console.warn("Firestore subscription failed in AdminEntryMistakes, fallback:", err);
       }
-    }
+    };
+
+    startFirestoreListener();
 
     return () => {
+      isDisposed = true;
       window.removeEventListener('sync-update', handleSyncUpdate);
-      if (unsubscribe) {
-        unsubscribe();
-      }
+      window.removeEventListener('firestore-fallback-activated', stopFirestore);
+      stopFirestore();
     };
   }, []);
 

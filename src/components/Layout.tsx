@@ -30,18 +30,23 @@ export default function Layout({ children, isAdmin, onLogout }: LayoutProps) {
         storage.removeItem('firestore_fallback');
       }
       setIsLocalMode(sessionStorage.getItem('firestore_fallback') === 'true');
+
+      const onFallback = () => setIsLocalMode(true);
+      window.addEventListener('firestore-fallback-activated', onFallback);
+      return () => window.removeEventListener('firestore-fallback-activated', onFallback);
     }
   }, []);
 
   const handleToggleDatabaseMode = async () => {
     if (typeof window !== 'undefined') {
-      if (isLocalMode) {
+      if (showAsLocalMode) {
         try {
           await fetch('/api/system/reconnect-db', { method: 'POST' });
         } catch (e) {
-          console.error('Failed to trigger server DB reconnect:', e);
+          console.warn('Failed to trigger server DB reconnect:', e);
         }
         sessionStorage.removeItem('firestore_fallback');
+        sessionStorage.removeItem('firestore_quota_exceeded');
         sessionStorage.removeItem('manual_local_mode');
         sessionStorage.removeItem('server_fallback');
       } else {

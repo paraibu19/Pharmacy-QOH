@@ -70,7 +70,7 @@ export default function GeneralView() {
 
   const [showSavedReminders, setShowSavedReminders] = useState(false);
   
-  const { medications, loading, error: fetchError, refresh, lastSynced, isSyncing } = useMedications(selectedLocation);
+  const { medications, loading, error: fetchError, refresh, lastSynced, isSyncing, isQuotaFallback } = useMedications(selectedLocation);
   const { medications: allMedications } = useMedications();
 
   const medicationsByItemCode = useMemo(() => {
@@ -97,7 +97,12 @@ export default function GeneralView() {
 
   useEffect(() => {
     if (fetchError) {
-      console.error("GeneralView fetch error:", fetchError);
+      const lower = fetchError.toLowerCase();
+      if (lower.includes('quota') || lower.includes('limit') || lower.includes('exhausted')) {
+        console.warn("GeneralView fetch notice (quota):", fetchError);
+      } else {
+        console.error("GeneralView fetch error:", fetchError);
+      }
     }
   }, [fetchError]);
 
@@ -738,6 +743,28 @@ export default function GeneralView() {
 
       {/* Main Content */}
       <div className="bg-white rounded-2xl border border-[#141414]/10 shadow-sm overflow-hidden min-h-[400px]">
+        {isQuotaFallback && !fetchError && (
+          <div className="p-4 m-4 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div className="space-y-1.5 text-xs text-amber-900">
+              <p className="font-bold uppercase tracking-tight">Cloud Firestore Daily Read Quota Exceeded — Local Mode Active</p>
+              <p className="leading-relaxed">
+                {medications.length > 0
+                  ? 'Showing cached local server inventory data. Cloud sync will resume automatically once the daily free read quota resets (midnight US Pacific Time) or billing is enabled.'
+                  : 'The free daily Firestore read quota has been reached for today, and the local server cache is currently empty. The quota resets automatically tomorrow (midnight US Pacific Time).'}
+              </p>
+              <a
+                href="https://console.firebase.google.com/project/ai-studio-applet-webapp-460eb/firestore/databases/ai-studio-abfb0483-2d9c-41c1-bab8-4bc8fbf75e69/data?openUpgradeDialog=true"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-block font-bold text-amber-800 underline hover:text-amber-950"
+              >
+                Upgrade Firebase Firestore Plan
+              </a>
+            </div>
+          </div>
+        )}
+
         {fetchError && (
           <div className="p-6 m-4 bg-red-50 border border-red-100 rounded-xl flex items-start gap-4 animate-in fade-in zoom-in-95 duration-500">
             <AlertCircle className="w-6 h-6 text-red-500 shrink-0 mt-0.5" />
