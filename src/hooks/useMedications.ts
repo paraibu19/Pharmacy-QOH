@@ -1,15 +1,4 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
-import { collection, onSnapshot, query, orderBy, getDocs } from 'firebase/firestore';
-import {
-  db,
-  auth,
-  OperationType,
-  isLocalFallbackActive,
-  isFallbackFirestoreError,
-  isQuotaExceededError,
-  activateLocalFallback,
-  ensureCloudAvailabilityChecked
-} from '../lib/firebase';
 import { Medication, PharmacyLocation } from '../types';
 import { sharedDb } from '../lib/sharedDb';
 import { localDb } from '../lib/localStorageDb';
@@ -36,17 +25,15 @@ const sharedState: SharedMedsState = {
 };
 
 const subscribers = new Set<() => void>();
-let activeCloudUnsubscribe: (() => void) | null = null;
-let fallbackInterval: ReturnType<typeof setInterval> | null = null;
+let pollingInterval: ReturnType<typeof setInterval> | null = null;
 let globalListenersAttached = false;
 let isFetchingShared = false;
-let isStartingCloud = false;
 
 function notifySubscribers() {
   subscribers.forEach(cb => cb());
 }
 
-async function loadFromSharedFallback(showLoading = false) {
+async function loadFromServerCache(showLoading = false) {
   if (isFetchingShared) return;
   isFetchingShared = true;
   if (showLoading) {
@@ -69,7 +56,7 @@ async function loadFromSharedFallback(showLoading = false) {
     sharedState.hasInitialData = true;
     sharedState.error = null;
   } catch (err: any) {
-    console.warn('Shared fallback medications fetch failed:', err?.message || err);
+    console.warn('Server cache medications fetch failed:', err?.message || err);
     sharedState.error = err?.message || 'Failed to load medications.';
   } finally {
     sharedState.loading = false;
@@ -79,29 +66,20 @@ async function loadFromSharedFallback(showLoading = false) {
   }
 }
 
-function stopCloudSubscription() {
-  if (activeCloudUnsubscribe) {
-    try {
-      activeCloudUnsubscribe();
-    } catch {}
-    activeCloudUnsubscribe = null;
-  }
-}
-
-function startFallbackPolling() {
-  if (fallbackInterval) return;
-  fallbackInterval = setInterval(() => {
+function startPolling() {
+  if (pollingInterval) return;
+  pollingInterval = setInterval(() => {
     const isSseConnected = typeof window !== 'undefined' && (window as any).__sseStatus?.connected;
     if (!isSseConnected) {
-      loadFromSharedFallback(false);
+      loadFromServerCache(false);
     }
   }, 15000);
 }
 
-function stopFallbackPolling() {
-  if (fallbackInterval) {
-    clearInterval(fallbackInterval);
-    fallbackInterval = null;
+function stopPolling() {
+  if (pollingInterval) {
+    clearInterval(pollingInterval);
+    pollingInterval = null;
   }
 }
 
@@ -117,8 +95,8 @@ function handleSyncUpdateEvent(e: Event) {
       sharedState.loading = false;
       sharedState.error = null;
       notifySubscribers();
-    } else if (isLocalFallbackActive()) {
-      loadFromSharedFallback(false);
+    } else {
+      loadFromServerCache(false);
     }
   }
 }
@@ -127,10 +105,15 @@ function handleFallbackActivatedEvent(e: Event) {
   const detail = (e as CustomEvent)?.detail;
   if (detail?.isQuota) {
     sharedState.isQuotaFallback = true;
+    notifySubscribers();
   }
-  stopCloudSubscription();
-  startFallbackPolling();
-  loadFromSharedFallback(false);
+}
+
+function handleCloudRecoveredEvent() {
+  if (sharedState.isQuotaFallback) {
+    sharedState.isQuotaFallback = false;
+    notifySubscribers();
+  }
 }
 
 function ensureGlobalWindowListeners() {
@@ -138,95 +121,15 @@ function ensureGlobalWindowListeners() {
   globalListenersAttached = true;
   window.addEventListener('sync-update', handleSyncUpdateEvent);
   window.addEventListener('firestore-fallback-activated', handleFallbackActivatedEvent);
+  window.addEventListener('firestore-cloud-recovered', handleCloudRecoveredEvent);
 }
 
-async function ensureSubscription() {
+function ensureSubscription() {
   ensureGlobalWindowListeners();
-
-  if (isLocalFallbackActive() || !db) {
-    stopCloudSubscription();
-    startFallbackPolling();
-    if (!sharedState.hasInitialData) {
-      loadFromSharedFallback(false);
-    }
-    return;
-  }
-
-  if (activeCloudUnsubscribe || isStartingCloud) return;
-  isStartingCloud = true;
-
+  startPolling();
   if (!sharedState.hasInitialData) {
-    sharedState.loading = true;
-    notifySubscribers();
+    loadFromServerCache(false);
   }
-
-  const cloudAvailable = await ensureCloudAvailabilityChecked();
-  isStartingCloud = false;
-
-  if (subscribers.size === 0) return;
-
-  if (!cloudAvailable || isLocalFallbackActive() || !db) {
-    stopCloudSubscription();
-    startFallbackPolling();
-    if (!sharedState.hasInitialData) {
-      loadFromSharedFallback(false);
-    }
-    return;
-  }
-
-  if (activeCloudUnsubscribe) return;
-
-  stopFallbackPolling();
-
-  const medsRef = collection(db, 'medications');
-  const q = query(medsRef, orderBy('itemName', 'asc'));
-
-  activeCloudUnsubscribe = onSnapshot(
-    q,
-    (snapshot) => {
-      const items: Medication[] = [];
-      snapshot.forEach((doc) => {
-        items.push({ id: doc.id, ...doc.data() } as Medication);
-      });
-      sharedState.items = items;
-      if (sharedState.hasInitialData) {
-        sharedState.lastSynced = new Date();
-      }
-      sharedState.hasInitialData = true;
-      sharedState.loading = false;
-      sharedState.error = null;
-      sharedState.isQuotaFallback = false;
-      notifySubscribers();
-    },
-    (err) => {
-      if (isFallbackFirestoreError(err)) {
-        const isQuota = isQuotaExceededError(err);
-        console.warn('[Firestore Auto-Fallback] Switching medications to local server mode:', err.message);
-        sharedState.isQuotaFallback = isQuota || sharedState.isQuotaFallback;
-        sharedState.error = null;
-        activateLocalFallback('client_medications_fallback', isQuota);
-        stopCloudSubscription();
-        startFallbackPolling();
-        loadFromSharedFallback(false);
-        return;
-      }
-
-      console.error('Firestore onSnapshot error:', err);
-      sharedState.error = err.message;
-      sharedState.loading = false;
-      const errInfo = {
-        error: err.message,
-        operationType: OperationType.LIST,
-        path: 'medications',
-        authInfo: {
-          userId: auth?.currentUser?.uid,
-          email: auth?.currentUser?.email,
-        }
-      };
-      console.error('Firestore Error Details: ', JSON.stringify(errInfo));
-      notifySubscribers();
-    }
-  );
 }
 
 export function useMedications(locationId?: PharmacyLocation) {
@@ -240,51 +143,13 @@ export function useMedications(locationId?: PharmacyLocation) {
     return () => {
       subscribers.delete(onUpdate);
       if (subscribers.size === 0) {
-        stopCloudSubscription();
-        stopFallbackPolling();
+        stopPolling();
       }
     };
   }, []);
 
   const refresh = useCallback(async (showLoading = false) => {
-    if (showLoading) {
-      sharedState.isSyncing = true;
-      notifySubscribers();
-    }
-
-    const cloudAvailable = await ensureCloudAvailabilityChecked();
-    if (!cloudAvailable || isLocalFallbackActive() || !db) {
-      await loadFromSharedFallback(showLoading);
-      return;
-    }
-
-    try {
-      const medsRef = collection(db, 'medications');
-      const q = query(medsRef, orderBy('itemName', 'asc'));
-      const snap = await getDocs(q);
-      const items: Medication[] = [];
-      snap.forEach((doc) => {
-        items.push({ id: doc.id, ...doc.data() } as Medication);
-      });
-      sharedState.items = items;
-      sharedState.lastSynced = new Date();
-      sharedState.hasInitialData = true;
-      sharedState.error = null;
-      sharedState.isQuotaFallback = false;
-    } catch (err: any) {
-      if (isFallbackFirestoreError(err)) {
-        const isQuota = isQuotaExceededError(err);
-        console.warn('Manual Firestore refresh hit fallback trigger, using local server:', err?.message);
-        sharedState.isQuotaFallback = isQuota || sharedState.isQuotaFallback;
-        activateLocalFallback('manual_refresh_fallback', isQuota);
-        await loadFromSharedFallback(showLoading);
-        return;
-      }
-      console.warn('Manual Firestore refresh failed:', err);
-    } finally {
-      sharedState.isSyncing = false;
-      notifySubscribers();
-    }
+    await loadFromServerCache(showLoading);
   }, []);
 
   const medications = useMemo(() => {

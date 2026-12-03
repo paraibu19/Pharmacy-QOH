@@ -19,8 +19,6 @@ import {
   Inbox,
   UserCheck
 } from 'lucide-react';
-import { db, isLocalFallbackActive, isFallbackFirestoreError, isQuotaExceededError, activateLocalFallback, ensureCloudAvailabilityChecked } from '../lib/firebase';
-import { collection, onSnapshot } from 'firebase/firestore';
 
 interface StoredMistake {
   id: string;
@@ -72,17 +70,14 @@ export default function ApplicationStorage() {
   const [isProcessingAction, setIsProcessingAction] = useState(false);
 
   useEffect(() => {
-    let isDisposed = false;
-    let unsubscribe: (() => void) | undefined = undefined;
-
-    // Always fetch initial items via REST API
+    // Fetch initial items via REST API
     fetchStoredItems();
 
-    // Always set up SSE sync listener
+    // Set up SSE sync listener
     const handleSyncUpdate = (e: Event) => {
       const customEvent = e as CustomEvent;
       if (customEvent.detail && customEvent.detail.type === 'application-storage') {
-        if (customEvent.detail.data) {
+        if (Array.isArray(customEvent.detail.data)) {
           const data = customEvent.detail.data;
           const loaded: StoredMistake[] = data.map((d: any) => ({
             id: d.id,
@@ -109,64 +104,8 @@ export default function ApplicationStorage() {
     };
     window.addEventListener('sync-update', handleSyncUpdate);
 
-    const stopFirestore = () => {
-      if (unsubscribe) {
-        try { unsubscribe(); } catch {}
-        unsubscribe = undefined;
-      }
-    };
-    window.addEventListener('firestore-fallback-activated', stopFirestore);
-
-    // Also listen to Firestore client-side if available and verified active
-    const startFirestoreListener = async () => {
-      if (!db || isLocalFallbackActive()) return;
-      const cloudAvailable = await ensureCloudAvailabilityChecked();
-      if (isDisposed || !cloudAvailable || !db || isLocalFallbackActive()) return;
-
-      try {
-        const colRef = collection(db, 'application_storage');
-        unsubscribe = onSnapshot(colRef, (snapshot) => {
-          const loaded: StoredMistake[] = [];
-          snapshot.forEach((doc) => {
-            const data = doc.data();
-            loaded.push({
-              id: doc.id,
-              actionDateTime: data.actionDateTime || '',
-              mrnOrganization: data.mrnOrganization || '',
-              personNameFull: data.personNameFull || '',
-              sex: data.sex || '',
-              nationality: data.nationality || '',
-              pharmacyLocation: data.pharmacyLocation || '',
-              actionType: data.actionType || '',
-              itemNumber: data.itemNumber || '',
-              labelDescription: data.labelDescription || '',
-              dispenseQuantity: data.dispenseQuantity || '',
-              actionPersonnelPharmacy: data.actionPersonnelPharmacy || '',
-              reasons: data.reasons || [],
-              savedAt: data.savedAt || ''
-            });
-          });
-          loaded.sort((a, b) => new Date(b.savedAt || 0).getTime() - new Date(a.savedAt || 0).getTime());
-          setItems(loaded);
-        }, (error) => {
-          console.warn("Firestore onSnapshot error on application_storage, relying on SSE/REST API:", error);
-          if (isFallbackFirestoreError(error)) {
-            activateLocalFallback('application_storage_fallback', isQuotaExceededError(error));
-            stopFirestore();
-          }
-        });
-      } catch (err) {
-        console.warn("Firestore subscription failed, relying on SSE/REST API:", err);
-      }
-    };
-
-    startFirestoreListener();
-
     return () => {
-      isDisposed = true;
       window.removeEventListener('sync-update', handleSyncUpdate);
-      window.removeEventListener('firestore-fallback-activated', stopFirestore);
-      stopFirestore();
     };
   }, []);
 

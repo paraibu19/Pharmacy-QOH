@@ -27,9 +27,8 @@ import { useSystemMetadata } from '../lib/useSystemMetadata';
 import BrandGenericReportModal from '../components/BrandGenericReportModal';
 import OracleQohModal from '../components/OracleQohModal';
 
-import { db, auth, isLocalFallbackActive, isFallbackFirestoreError, isQuotaExceededError, activateLocalFallback, ensureCloudAvailabilityChecked } from '../lib/firebase';
+import { db, auth } from '../lib/firebase';
 import { signInAnonymously } from 'firebase/auth';
-import { collection, query, where, getDocs } from 'firebase/firestore';
 
 import LinkedItemsModal from '../components/LinkedItemsModal';
 import MedicationFormModal from '../components/MedicationFormModal';
@@ -846,49 +845,14 @@ export default function AdminDashboard() {
     setSuccess(null);
     setError(null);
     try {
-      // 1. Fetch Medications
-      let medsList: Medication[] = [];
-      const cloudAvailable = await ensureCloudAvailabilityChecked();
-      if (cloudAvailable && db && !isLocalFallbackActive()) {
-        try {
-          const snap = await getDocs(collection(db, 'medications'));
-          snap.forEach(docSnap => {
-            medsList.push({ id: docSnap.id, ...docSnap.data() } as Medication);
-          });
-        } catch (err) {
-          if (isFallbackFirestoreError(err)) {
-            activateLocalFallback('admin_export_meds_fallback', isQuotaExceededError(err));
-            medsList = await sharedDb.getMedications();
-          } else {
-            throw err;
-          }
-        }
-      } else {
-        medsList = await sharedDb.getMedications();
-      }
+      // 1. Fetch Medications from server cache
+      let medsList: Medication[] = await sharedDb.getMedications().catch(() => []);
       if (medsList.length === 0 && allMedications && allMedications.length > 0) {
         medsList = allMedications;
       }
 
-      // 2. Fetch Audits
-      let auditsList: any[] = [];
-      if (cloudAvailable && db && !isLocalFallbackActive()) {
-        try {
-          const snap = await getDocs(collection(db, 'inventory_audits'));
-          snap.forEach(docSnap => {
-            auditsList.push({ id: docSnap.id, ...docSnap.data() });
-          });
-        } catch (err) {
-          if (isFallbackFirestoreError(err)) {
-            activateLocalFallback('admin_export_audits_fallback', isQuotaExceededError(err));
-            auditsList = await sharedDb.getAudits();
-          } else {
-            throw err;
-          }
-        }
-      } else {
-        auditsList = await sharedDb.getAudits();
-      }
+      // 2. Fetch Audits from server cache
+      const auditsList: any[] = await sharedDb.getAudits().catch(() => []);
       
       // Sort audits descending by date
       auditsList.sort((a, b) => {
@@ -1161,28 +1125,10 @@ export default function AdminDashboard() {
     let targetMeds: Medication[] = [];
 
     try {
-      // Direct fresh fetch to avoid any stale state closures
-      const cloudAvailable = await ensureCloudAvailabilityChecked();
-      if (cloudAvailable && db && !isLocalFallbackActive()) {
-        const snapshot = await getDocs(collection(db, 'medications'));
-        const cloudMeds: Medication[] = [];
-        snapshot.forEach(docSnap => {
-          cloudMeds.push({ id: docSnap.id, ...docSnap.data() } as Medication);
-        });
-        targetMeds = cloudMeds;
-      } else {
-        targetMeds = await sharedDb.getMedications();
-      }
+      targetMeds = await sharedDb.getMedications();
     } catch (e) {
-      if (isFallbackFirestoreError(e)) {
-        activateLocalFallback('admin_expiration_scan_fallback', isQuotaExceededError(e));
-      }
-      console.warn("Failed to fetch medications directly for scan, using local fallback:", e);
-      try {
-        targetMeds = await sharedDb.getMedications();
-      } catch {
-        targetMeds = allMedications || [];
-      }
+      console.warn("Failed to fetch medications from server cache for scan, using local hook state:", e);
+      targetMeds = allMedications || [];
     }
 
     const tempReportList: any[] = [];
@@ -2330,22 +2276,7 @@ export default function AdminDashboard() {
         await refresh();
         
         // Fetch up-to-date medications to correctly check for missing translations
-        let latestMeds: Medication[] = [];
-        try {
-          const cloudAvailable = await ensureCloudAvailabilityChecked();
-          if (!cloudAvailable || !db || isLocalFallbackActive()) {
-            latestMeds = await sharedDb.getMedications();
-          } else {
-            const snap = await getDocs(query(collection(db, 'medications')));
-            latestMeds = snap.docs.map(doc => ({ id: doc.id, ...doc.data() })) as any[];
-          }
-        } catch (err) {
-          if (isFallbackFirestoreError(err)) {
-            activateLocalFallback('admin_import_check_fallback', isQuotaExceededError(err));
-          }
-          console.warn('Failed to fetch latest medications for translation count, trying local server:', err);
-          latestMeds = await sharedDb.getMedications().catch(() => []);
-        }
+        const latestMeds: Medication[] = await sharedDb.getMedications().catch(() => []);
 
         // Check untranslated count amongst the locations that were imported
         const uploadedLocs = new Set(allMedsList.map(m => m.locationId));
@@ -2413,14 +2344,12 @@ export default function AdminDashboard() {
       let updatedCount = 0;
       let skipped: string[] = [];
 
-      // If we don't have Firebase, fetch ALL medications once to matching against all locations
+      // Fetch ALL medications once to match against all locations
       let allMeds: Medication[] = medications;
-      if (!db) {
-        try {
-          allMeds = await sharedDb.getMedications();
-        } catch (e) {
-          console.warn("Could not fetch all meds for bulk matching, using current location list only.");
-        }
+      try {
+        allMeds = await sharedDb.getMedications();
+      } catch (e) {
+        console.warn("Could not fetch all meds for bulk matching, using current location list only.");
       }
 
       // Process in small batches to avoid blocking UI too much
@@ -2688,27 +2617,10 @@ export default function AdminDashboard() {
 
     let targetMeds: Medication[] = [];
     try {
-      const cloudAvailable = await ensureCloudAvailabilityChecked();
-      if (cloudAvailable && db && !isLocalFallbackActive()) {
-        const snapshot = await getDocs(collection(db, 'medications'));
-        const cloudMeds: Medication[] = [];
-        snapshot.forEach(docSnap => {
-          cloudMeds.push({ id: docSnap.id, ...docSnap.data() } as Medication);
-        });
-        targetMeds = cloudMeds;
-      } else {
-        targetMeds = await sharedDb.getMedications();
-      }
+      targetMeds = await sharedDb.getMedications();
     } catch (e) {
-      if (isFallbackFirestoreError(e)) {
-        activateLocalFallback('admin_translate_fetch_fallback', isQuotaExceededError(e));
-      }
-      console.warn("Failed to fetch medications directly for translation, using local fallback:", e);
-      try {
-        targetMeds = await sharedDb.getMedications();
-      } catch {
-        targetMeds = allMedications || [];
-      }
+      console.warn("Failed to fetch medications from server cache for translation, using local hook state:", e);
+      targetMeds = allMedications || [];
     }
     
     // Filter items that need translation (have English or Arabic text but missing any of the target language translations)

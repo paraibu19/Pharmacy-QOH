@@ -3,9 +3,7 @@ import { NavLink, Link } from 'react-router-dom';
 import { Pill, ShieldCheck, ClipboardList, LayoutDashboard, CloudOff, Cloud, Wrench, CalendarDays, Menu, X as XIcon, LogOut, RefreshCw, UploadCloud, Smartphone, AlertCircle, Sparkles, BarChart3 } from 'lucide-react';
 import { format } from 'date-fns';
 import { PharmacyLocation, PHARMACY_NAMES } from '../types';
-import { db } from '../lib/firebase';
 import { motion, AnimatePresence } from 'framer-motion';
-import { onSnapshotsInSync } from 'firebase/firestore';
 import { useSystemMetadata } from '../lib/useSystemMetadata';
 import { formatSafeDate } from '../lib/formatters';
 import InstallGuideModal from './InstallGuideModal';
@@ -32,8 +30,17 @@ export default function Layout({ children, isAdmin, onLogout }: LayoutProps) {
       setIsLocalMode(sessionStorage.getItem('firestore_fallback') === 'true');
 
       const onFallback = () => setIsLocalMode(true);
+      const onRecovered = () => {
+        if (sessionStorage.getItem('manual_local_mode') !== 'true') {
+          setIsLocalMode(false);
+        }
+      };
       window.addEventListener('firestore-fallback-activated', onFallback);
-      return () => window.removeEventListener('firestore-fallback-activated', onFallback);
+      window.addEventListener('firestore-cloud-recovered', onRecovered);
+      return () => {
+        window.removeEventListener('firestore-fallback-activated', onFallback);
+        window.removeEventListener('firestore-cloud-recovered', onRecovered);
+      };
     }
   }, []);
 

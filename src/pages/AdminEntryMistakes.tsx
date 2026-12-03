@@ -28,8 +28,6 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { useMedications } from '../hooks/useMedications';
 import { Medication } from '../types';
 import { sessionStorage } from '../lib/storage';
-import { db, isLocalFallbackActive, isFallbackFirestoreError, isQuotaExceededError, activateLocalFallback, ensureCloudAvailabilityChecked } from '../lib/firebase';
-import { collection, onSnapshot } from 'firebase/firestore';
 
 // Types representing the database schema
 interface ParameterRow {
@@ -557,64 +555,8 @@ export default function AdminEntryMistakes() {
     };
     window.addEventListener('sync-update', handleSyncUpdate);
 
-    const stopFirestore = () => {
-      if (unsubscribe) {
-        try { unsubscribe(); } catch {}
-        unsubscribe = undefined;
-      }
-    };
-    window.addEventListener('firestore-fallback-activated', stopFirestore);
-
-    // Also listen to Firestore client-side if available and verified active
-    const startFirestoreListener = async () => {
-      if (!db || isLocalFallbackActive()) return;
-      const cloudAvailable = await ensureCloudAvailabilityChecked();
-      if (isDisposed || !cloudAvailable || !db || isLocalFallbackActive()) return;
-
-      try {
-        const colRef = collection(db, 'application_storage');
-        unsubscribe = onSnapshot(colRef, (snapshot) => {
-          const loaded: any[] = [];
-          snapshot.forEach((doc) => {
-            const data = doc.data();
-            loaded.push({
-              id: doc.id,
-              actionDateTime: data.actionDateTime || '',
-              mrnOrganization: data.mrnOrganization || '',
-              personNameFull: data.personNameFull || '',
-              sex: data.sex || '',
-              nationality: data.nationality || '',
-              pharmacyLocation: data.pharmacyLocation || '',
-              actionType: data.actionType || '',
-              itemNumber: data.itemNumber || '',
-              labelDescription: data.labelDescription || '',
-              dispenseQuantity: data.dispenseQuantity || '',
-              actionPersonnelPharmacy: data.actionPersonnelPharmacy || '',
-              reasons: data.reasons || [],
-              savedAt: data.savedAt || ''
-            });
-          });
-          loaded.sort((a, b) => new Date(b.savedAt || 0).getTime() - new Date(a.savedAt || 0).getTime());
-          setSavedStorageItems(loaded);
-        }, (error) => {
-          console.warn("Firestore onSnapshot error on application_storage mapping:", error);
-          if (isFallbackFirestoreError(error)) {
-            activateLocalFallback('entry_mistakes_storage_fallback', isQuotaExceededError(error));
-            stopFirestore();
-          }
-        });
-      } catch (err) {
-        console.warn("Firestore subscription failed in AdminEntryMistakes, fallback:", err);
-      }
-    };
-
-    startFirestoreListener();
-
     return () => {
-      isDisposed = true;
       window.removeEventListener('sync-update', handleSyncUpdate);
-      window.removeEventListener('firestore-fallback-activated', stopFirestore);
-      stopFirestore();
     };
   }, []);
 

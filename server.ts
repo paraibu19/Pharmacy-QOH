@@ -155,7 +155,7 @@ class CollectionRefAdapter {
     if (this.queryConstraints.length > 0) {
       q = query(colRef, ...this.queryConstraints);
     } else if (this.path === 'application_storage') {
-      q = query(colRef, orderBy('savedAt', 'desc'), limit(1000));
+      q = query(colRef, orderBy('savedAt', 'desc'), limit(250));
     }
     const timeoutPromise = new Promise<never>((_, reject) => {
       setTimeout(() => reject(new Error('Firestore getDocs timed out')), 60000);
@@ -170,7 +170,7 @@ class CollectionRefAdapter {
     if (this.queryConstraints.length > 0) {
       q = query(colRef, ...this.queryConstraints);
     } else if (this.path === 'application_storage') {
-      q = query(colRef, orderBy('savedAt', 'desc'), limit(1000));
+      q = query(colRef, orderBy('savedAt', 'desc'), limit(250));
     }
     return onSnapshot(q, (snap) => {
       onNext(new QuerySnapshotAdapter(snap));
@@ -703,6 +703,49 @@ app.get('/api/auth/settings', (req, res) => {
   res.json({ 
     adminEmail: settings.adminEmail 
   });
+});
+
+app.get('/api/auth/portal-password/:portal', (req, res) => {
+  try {
+    const { portal } = req.params;
+    if (portal !== 'pharmacist' && portal !== 'order') {
+      return res.status(400).json({ error: 'Invalid portal type' });
+    }
+    const settings = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+    const defaultPass = portal === 'pharmacist' ? 'pharmacist123' : 'order123';
+    const password = portal === 'pharmacist'
+      ? (settings.pharmacistPassword || defaultPass)
+      : (settings.orderPassword || defaultPass);
+    res.json({ password });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/portal-password/:portal', (req, res) => {
+  try {
+    const { portal } = req.params;
+    const { newPassword } = req.body;
+    if (portal !== 'pharmacist' && portal !== 'order') {
+      return res.status(400).json({ error: 'Invalid portal type' });
+    }
+    if (!newPassword || typeof newPassword !== 'string') {
+      return res.status(400).json({ error: 'newPassword is required' });
+    }
+    const settings = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+    if (portal === 'pharmacist') {
+      settings.pharmacistPassword = newPassword;
+    } else {
+      settings.orderPassword = newPassword;
+    }
+    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2));
+    saveSettingsToFirestore(settings).catch(err => {
+      console.error('[Firebase Settings Sync] Failed to sync portal password to Firestore:', err.message);
+    });
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Firestore Sync Helpers and Converters
@@ -1334,13 +1377,6 @@ async function deduplicateWorkloadRecords(): Promise<{ totalBefore: number; tota
       // Regenerate workload summary
       await generateWorkloadSummary().catch(err => console.error('[Deduplication] Failed to generate workload summary:', err.message));
       
-      // Save to Firestore in background
-      if (adminDb) {
-        saveWorkloadRecordsBulkToFirestoreNdjson().catch(err => {
-          console.error('[Background Firebase Sync Error during deduplication] Failed to save workload records:', err.message);
-        });
-      }
-      
       notifyClients('workload-records', { updated: true });
     } else {
       console.log(`[Deduplication] No duplicates found in workload records. Total records: ${totalBefore}`);
@@ -1732,15 +1768,12 @@ async function syncAllFromFirestoreAtStartup() {
     // collection caches (medications, audits, entry_mistakes_configs, application_storage, rosters)
     // are hydrated automatically when setupFirestoreListeners() receives their initial snapshots,
     // avoiding duplicate full-collection reads on every startup.
+    // Note: workload_records (54+ MB across 660+ chunks) is kept out of automatic Firestore startup sync
+    // to prevent exhausting the free daily 50,000 read-unit quota across container boots.
     const steps: Array<[string, () => Promise<any>]> = [
       ['settings', syncSettingsFromFirestore],
       ['uploaded files', syncUploadedFilesFromFirestore]
     ];
-
-    const hasLocalWorkload = fs.existsSync(WORKLOAD_RECORDS_FILE) && fs.statSync(WORKLOAD_RECORDS_FILE).size > 10;
-    if (!hasLocalWorkload) {
-      steps.push(['workload records', syncWorkloadRecordsFromFirestore]);
-    }
 
     for (const [label, fn] of steps) {
       if (!adminDb) {
@@ -1878,26 +1911,46 @@ function setupFirestoreListeners() {
     });
     activeUnsubscribes.push(unsubMistakesConfig);
 
-    // 4. Listen to application storage
+    // 4. Listen to application storage (newest 250 docs merged with local archive)
     const unsubAppStorage = adminDb.collection('application_storage').onSnapshot((snapshot: any) => {
       try {
-        const items: any[] = [];
+        const incoming: any[] = [];
         snapshot.forEach((doc: any) => {
           const data = parseFirestoreDoc(doc);
           if (data && Array.isArray(data.records)) {
-            items.push(...data.records);
+            incoming.push(...data.records);
           } else if (data && !data.chunkId) {
-            items.push(data);
+            incoming.push(data);
           }
         });
-        items.sort((a, b) => {
+
+        let mergedItems = incoming;
+        if (incoming.length > 0 && fs.existsSync(APPLICATION_STORAGE_FILE)) {
+          try {
+            const existing = JSON.parse(fs.readFileSync(APPLICATION_STORAGE_FILE, 'utf8'));
+            if (Array.isArray(existing) && existing.length > 0) {
+              const byKey = new Map<string, any>();
+              for (const item of existing) {
+                const key = item.id || `${item.mrnOrganization || ''}|||${item.actionDateTime || ''}|||${item.itemNumber || ''}`;
+                byKey.set(key, item);
+              }
+              for (const item of incoming) {
+                const key = item.id || `${item.mrnOrganization || ''}|||${item.actionDateTime || ''}|||${item.itemNumber || ''}`;
+                byKey.set(key, item);
+              }
+              mergedItems = Array.from(byKey.values());
+            }
+          } catch {}
+        }
+
+        mergedItems.sort((a, b) => {
           const sa = a.savedAt || '';
           const sb = b.savedAt || '';
           return sa > sb ? -1 : (sa < sb ? 1 : 0);
         });
-        fs.writeFileSync(APPLICATION_STORAGE_FILE, JSON.stringify(items, null, 2));
-        console.log(`[Firebase Admin Sync] Real-time Application Storage Sync: Updated ${items.length} items.`);
-        notifyClients('application-storage', items);
+        fs.writeFileSync(APPLICATION_STORAGE_FILE, JSON.stringify(mergedItems, null, 2));
+        console.log(`[Firebase Admin Sync] Real-time Application Storage Sync: Updated ${mergedItems.length} items.`);
+        notifyClients('application-storage', mergedItems);
       } catch (err: any) {
         console.error('[Firebase Admin Sync] Error processing application storage snapshot:', err.message);
       }
@@ -1956,36 +2009,8 @@ function setupFirestoreListeners() {
     });
     activeUnsubscribes.push(unsubRosters);
 
-    // 7. Listen to workload records chunks (only log update notifications, no local OOM sync)
-    // We restrict the listener to limit(1) to avoid downloading all documents in this huge collection,
-    // which otherwise fails with 128MB Firestore snapshot limits.
-    const unsubWorkloadRecords = adminDb.collection('workload_records')
-      .orderBy('updatedAt', 'desc')
-      .limit(1)
-      .onSnapshot((snapshot: any) => {
-        try {
-          console.log('[Firebase Admin Sync] Real-time Workload Records Sync: Notification received.');
-          notifyClients('workload-records', { updated: true });
-        } catch (err: any) {
-          console.error('[Firebase Admin Sync] Error processing workload records chunks snapshot:', err.message);
-        }
-      }, (err: any) => {
-        console.warn('[Firebase Admin Sync] Failed to setup ordered workload records snapshot, falling back to simple limit(1)...');
-        const fallbackUnsub = adminDb.collection('workload_records')
-          .limit(1)
-          .onSnapshot((snapshot: any) => {
-            try {
-              console.log('[Firebase Admin Sync] Real-time Workload Records Sync (fallback): Notification received.');
-              notifyClients('workload-records', { updated: true });
-            } catch (err2: any) {
-              console.error('[Firebase Admin Sync] Error processing fallback workload records snapshot:', err2.message);
-            }
-          }, (err2: any) => {
-            handleListenerError(err2, 'listen workload records chunks');
-          });
-        activeUnsubscribes.push(fallbackUnsub);
-      });
-    activeUnsubscribes.push(unsubWorkloadRecords);
+    // 7. Workload records real-time listener is disabled to avoid triggering large Firestore quota/stream reads.
+    // Updates are broadcast directly via SSE when workload endpoints modify WORKLOAD_RECORDS_FILE.
 
     // 8. Listen to system settings (allows instant administrative credentials/password sync between dev and preview environments)
     const unsubSystemSettings = adminDb.collection('system').doc('settings').onSnapshot((docSnap: any) => {
@@ -2093,6 +2118,15 @@ app.get('/api/medications', async (req, res) => {
 app.post('/api/medications', async (req, res) => {
   try {
     const meds = JSON.parse(fs.readFileSync(MEDS_FILE, 'utf8'));
+    const duplicate = meds.find(
+      (m: any) => m.itemCode === req.body?.itemCode && m.locationId === req.body?.locationId
+    );
+    if (duplicate) {
+      return res.status(409).json({
+        error: `Item code ${req.body?.itemCode} already exists in this location.`
+      });
+    }
+
     const newMed = {
       ...req.body,
       id: Math.random().toString(36).substring(2, 15),
@@ -2100,13 +2134,15 @@ app.post('/api/medications', async (req, res) => {
       lastUpdatedAt: new Date().toISOString()
     };
     meds.push(newMed);
+    meds.sort((a: any, b: any) => (a.itemName || '').localeCompare(b.itemName || ''));
     fs.writeFileSync(MEDS_FILE, JSON.stringify(meds, null, 2));
 
     if (adminDb) {
-      await saveMedicationToFirestore(newMed).catch(err => console.error(err));
+      saveMedicationToFirestore(newMed).catch(err => handleAdminDbError(err, 'save medication'));
     }
 
     updateSystemMetadataInFirestore().catch(err => console.error(err));
+    notifyClients('medications', meds);
 
     res.status(201).json(newMed);
   } catch (err: any) {
@@ -2124,15 +2160,57 @@ app.put('/api/medications/:id', async (req, res) => {
       fs.writeFileSync(MEDS_FILE, JSON.stringify(meds, null, 2));
 
       if (adminDb) {
-        await saveMedicationToFirestore(meds[index]).catch(err => console.error(err));
+        saveMedicationToFirestore(meds[index]).catch(err => handleAdminDbError(err, 'update medication'));
       }
 
       updateSystemMetadataInFirestore().catch(err => console.error(err));
+      notifyClients('medications', meds);
 
       res.json(meds[index]);
     } else {
       res.status(404).send('Not found');
     }
+  } catch (err: any) {
+    res.status(500).json({ error: err.message, stack: err.stack, details: String(err) });
+  }
+});
+
+app.post('/api/medications/bulk-update', async (req, res) => {
+  try {
+    const { updates } = req.body;
+    if (!Array.isArray(updates)) {
+      return res.status(400).json({ error: 'updates array is required' });
+    }
+
+    const meds = JSON.parse(fs.readFileSync(MEDS_FILE, 'utf8'));
+    const medsById = new Map<string, number>();
+    meds.forEach((m: any, idx: number) => medsById.set(m.id, idx));
+
+    const updatedMeds: any[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const u of updates) {
+      if (!u || !u.id || !u.data) continue;
+      const idx = medsById.get(u.id);
+      if (idx !== undefined) {
+        meds[idx] = { ...meds[idx], ...u.data, lastUpdatedAt: nowIso };
+        updatedMeds.push(meds[idx]);
+      }
+    }
+
+    if (updatedMeds.length > 0) {
+      meds.sort((a: any, b: any) => (a.itemName || '').localeCompare(b.itemName || ''));
+      fs.writeFileSync(MEDS_FILE, JSON.stringify(meds, null, 2));
+
+      if (adminDb) {
+        saveMedicationsBulkToFirestore(updatedMeds).catch(err => handleAdminDbError(err, 'bulk-update medications'));
+      }
+
+      updateSystemMetadataInFirestore().catch(err => console.error(err));
+      notifyClients('medications', meds);
+    }
+
+    res.json({ success: true, updatedCount: updatedMeds.length });
   } catch (err: any) {
     res.status(500).json({ error: err.message, stack: err.stack, details: String(err) });
   }
@@ -2146,10 +2224,11 @@ app.delete('/api/medications/:id', async (req, res) => {
     fs.writeFileSync(MEDS_FILE, JSON.stringify(meds, null, 2));
 
     if (adminDb) {
-      await deleteMedicationFromFirestore(id).catch(err => console.error(err));
+      deleteMedicationFromFirestore(id).catch(err => handleAdminDbError(err, 'delete medication'));
     }
 
     updateSystemMetadataInFirestore().catch(err => console.error(err));
+    notifyClients('medications', meds);
 
     res.status(204).send();
   } catch (err: any) {
@@ -2265,13 +2344,15 @@ app.post('/api/medications/bulk', async (req, res) => {
       }
     });
 
+    meds.sort((a: any, b: any) => (a.itemName || '').localeCompare(b.itemName || ''));
     fs.writeFileSync(MEDS_FILE, JSON.stringify(meds, null, 2));
 
     if (adminDb) {
-      saveMedicationsBulkToFirestore(newMeds).catch(err => console.error(err));
+      saveMedicationsBulkToFirestore(newMeds).catch(err => handleAdminDbError(err, 'bulk-save medications'));
     }
 
     updateSystemMetadataInFirestore().catch(err => console.error(err));
+    notifyClients('medications', meds);
 
     res.json({ count: newMeds.length });
   } catch (err: any) {
@@ -2394,10 +2475,11 @@ app.post('/api/audits', async (req, res) => {
     fs.writeFileSync(AUDITS_FILE, JSON.stringify(audits, null, 2));
 
     if (adminDb) {
-      await saveAuditToFirestore(newAudit).catch(err => console.error(err));
+      saveAuditToFirestore(newAudit).catch(err => handleAdminDbError(err, 'save audit'));
     }
 
     updateSystemMetadataInFirestore().catch(err => console.error(err));
+    notifyClients('audits', audits);
 
     res.status(201).json(newAudit);
   } catch (err: any) {
@@ -2457,6 +2539,35 @@ app.post('/api/translation_cache', (req, res) => {
     const updates = req.body;
     Object.assign(cache, updates);
     fs.writeFileSync(TRANSLATION_CACHE_FILE, JSON.stringify(cache, null, 2));
+
+    if (adminDb && updates && typeof updates === 'object') {
+      const dbAdapter = adminDb;
+      const entries = Object.entries(updates);
+      if (entries.length > 0) {
+        firestoreWriteQueue.enqueue(async () => {
+          if (!dbAdapter || adminDb !== dbAdapter || !dbAdapter.db) return;
+          let batch = dbAdapter.batch();
+          let count = 0;
+          for (const [hash, entry] of entries) {
+            const docRef = dbAdapter.collection('translation_cache').doc(hash);
+            batch.set(docRef, cleanServerUndefined({
+              ...(typeof entry === 'object' && entry !== null ? entry : { value: entry }),
+              updatedAt: new Date().toISOString()
+            }), { merge: true });
+            count++;
+            if (count >= 250) {
+              await batch.commit();
+              batch = dbAdapter.batch();
+              count = 0;
+            }
+          }
+          if (count > 0) {
+            await batch.commit();
+          }
+        }).catch((err: any) => handleAdminDbError(err, 'save translation cache'));
+      }
+    }
+
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: 'Failed to write translation cache' });
@@ -2473,8 +2584,12 @@ app.post('/api/system/reset', async (req, res) => {
     }
 
     if (adminDb) {
-      await resetAllInFirestore().catch(err => console.error(err));
+      resetAllInFirestore().catch(err => handleAdminDbError(err, 'reset all'));
     }
+
+    updateSystemMetadataInFirestore().catch(err => console.error(err));
+    notifyClients('medications', []);
+    notifyClients('audits', []);
 
     res.json({ success: true });
   } catch (err: any) {
@@ -2741,11 +2856,6 @@ app.post('/api/workload-records/upload/end', async (req, res) => {
     
     if (addedCount > 0) {
       await generateWorkloadSummary().catch(err => console.error(err));
-      if (adminDb) {
-        saveWorkloadRecordsBulkToFirestoreNdjson().catch(err => {
-          console.error('[Background Firebase Sync Error] Failed to save workload records:', err.message);
-        });
-      }
       updateSystemMetadataInFirestore().catch(err => {
         console.error('[Background Firebase Sync Error] Failed to update system metadata:', err.message);
       });
@@ -3133,17 +3243,30 @@ app.post('/api/workload-records', async (req, res) => {
     
     if (addedCount > 0) {
       await generateWorkloadSummary().catch(err => console.error(err));
-      if (adminDb) {
-        saveWorkloadRecordsBulkToFirestoreNdjson().catch(err => {
-          console.error('[Background Firebase Sync Error] Failed to save workload records:', err.message);
-        });
-      }
     }
     
     notifyClients('workload-records', { updated: true });
     res.json({ success: true, added: addedCount });
   } catch (err: any) {
     res.status(500).json({ error: err.message, stack: err.stack, details: String(err) });
+  }
+});
+
+// Explicit manual sync endpoint (not called automatically so 54MB workload chunks never exhaust daily read quota)
+app.post('/api/workload-records/sync-from-cloud', async (req, res) => {
+  try {
+    if (!adminDb) {
+      tryInitializeAdminDb(true);
+    }
+    if (!adminDb) {
+      return res.status(503).json({ success: false, error: 'Cloud Firestore is unavailable or in cooldown.' });
+    }
+    await syncWorkloadRecordsFromFirestore();
+    await generateWorkloadSummary().catch(err => console.error(err));
+    notifyClients('workload-records', { updated: true });
+    res.json({ success: true, message: 'Workload records synced from Cloud Firestore.' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -3167,8 +3290,6 @@ app.post('/api/workload-records/reset', async (req, res) => {
     }
     
     if (adminDb) {
-      // Run in background to prevent request timeout during large database resets
-      resetWorkloadRecordsInFirestore().catch(err => handleAdminDbError(err, 'reset workload records'));
       const dbAdapter = adminDb;
       firestoreWriteQueue.enqueue(async () => {
         if (!dbAdapter || adminDb !== dbAdapter || !dbAdapter.db) return;
@@ -3501,6 +3622,7 @@ app.post('/api/application-storage', async (req, res) => {
         saveMismatchesBulkToFirestore(newlyAddedItems).catch(err => console.error(err));
       }
       updateSystemMetadataInFirestore().catch(err => console.error(err));
+      notifyClients('application-storage', items);
     }
     res.json({ success: true, count: items.length });
   } catch (err: any) {
@@ -3548,6 +3670,7 @@ app.post('/api/application-storage/delete', async (req, res) => {
       }
 
       updateSystemMetadataInFirestore().catch(err => console.error(err));
+      notifyClients('application-storage', items);
     }
     
     res.json({ success: true, count: items.length });
@@ -3573,6 +3696,7 @@ app.post('/api/application-storage/reset', async (req, res) => {
     }
 
     updateSystemMetadataInFirestore().catch(err => console.error(err));
+    notifyClients('application-storage', []);
 
     res.json({ success: true });
   } catch (err: any) {
@@ -4212,9 +4336,24 @@ async function startServer() {
 
   // Vite middleware for development
   if (!isProd) {
+    process.env.DISABLE_HMR = 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: "spa",
+    });
+    app.get('/@vite/client', async (req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result) return next();
+        const patchedCode = result.code
+          .replace('await wsTransport.connect(handlers);', 'return;')
+          .replace('ws.send(JSON.stringify(data));', 'if (ws && ws.readyState === 1) ws.send(JSON.stringify(data));');
+        res.setHeader('Content-Type', 'application/javascript');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(patchedCode);
+      } catch {
+        next();
+      }
     });
     app.use(vite.middlewares);
   } else {

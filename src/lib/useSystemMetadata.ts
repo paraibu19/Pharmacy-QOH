@@ -1,15 +1,11 @@
 import { useState, useEffect } from 'react';
-import { doc, onSnapshot, setDoc, serverTimestamp } from 'firebase/firestore';
 import {
-  db,
   isLocalFallbackActive,
-  isFallbackFirestoreError,
-  isQuotaExceededError,
   activateLocalFallback,
-  ensureCloudAvailabilityChecked
+  clearLocalFallback
 } from './firebase';
 import { localDb } from './localStorageDb';
-import { storage, sessionStorage, safeReload } from './storage';
+import { storage, sessionStorage } from './storage';
 
 export function useSystemMetadata() {
   const [lastUpdate, setLastUpdate] = useState<string | null>(() => {
@@ -26,19 +22,11 @@ export function useSystemMetadata() {
       setIsMesaieedHidden(hidden);
       window.dispatchEvent(new Event('local-storage-update'));
 
-      if (db && !isLocalFallbackActive()) {
-        const metaRef = doc(db, 'system', 'metadata');
-        await setDoc(metaRef, {
-          isMesaieedHidden: hidden,
-          lastSettingUpdate: serverTimestamp()
-        }, { merge: true });
-      } else {
-        await fetch('/api/system/metadata/settings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ isMesaieedHidden: hidden })
-        }).catch(err => console.warn('Failed to sync setting to server:', err));
-      }
+      await fetch('/api/system/metadata/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isMesaieedHidden: hidden })
+      }).catch(err => console.warn('Failed to sync setting to server:', err));
     } catch (e) {
       console.warn('Failed to set Mesaieed hidden setting:', e);
     }
@@ -52,20 +40,28 @@ export function useSystemMetadata() {
           throw new Error('Failed to fetch metadata');
         })
         .then(data => {
+          const isManualLocal = typeof window !== 'undefined' && sessionStorage.getItem('manual_local_mode') === 'true';
+
           if (data && data.quotaExceeded) {
             setIsCloudActive(false);
             activateLocalFallback('server_quota_exceeded', true);
-          } else if (data && data.firebaseActive !== undefined) {
-            setIsCloudActive(!!data.firebaseActive && !isLocalFallbackActive());
+          } else if (data && data.firebaseActive === true && !data.quotaExceeded) {
+            if (!isManualLocal) {
+              clearLocalFallback();
+              setIsCloudActive(true);
+            } else {
+              setIsCloudActive(false);
+            }
+          } else if (data && data.firebaseActive === false) {
+            setIsCloudActive(false);
           }
 
           if (data && data.lastDataUpdate) {
             const dateObj = new Date(data.lastDataUpdate);
             const timestamp = dateObj.toISOString();
-            
-            const serverCloudActive = data.firebaseActive !== false;
-            const isManualLocal = isLocalFallbackActive();
-            
+
+            const serverCloudActive = data.firebaseActive !== false && !data.quotaExceeded;
+
             if (serverCloudActive && !isManualLocal) {
               storage.setItem('aw_pharmacy_last_update', timestamp);
               setLastUpdate(timestamp);
@@ -85,26 +81,6 @@ export function useSystemMetadata() {
               storage.setItem('aw_pharmacy_hide_mesaieed', hidden ? 'true' : 'false');
               setIsMesaieedHidden(hidden);
             }
-          }
-
-          const isDevOrIframe = typeof window !== 'undefined' && 
-            (window.location.hostname === 'localhost' || 
-             window.location.hostname.includes('127.0.0.1') || 
-             window.location.hostname.includes('.run.app') || 
-             window.self !== window.top);
-
-          if (data && data.firebaseActive === false && !isLocalFallbackActive() && !isDevOrIframe) {
-            console.warn("[Firebase Auto-Fallback] Server is running in local storage mode. Switching client to match.");
-            sessionStorage.setItem('server_fallback', 'true');
-            activateLocalFallback("server_fallback_triggered", !!data.quotaExceeded);
-            return;
-          } else if (data && data.firebaseActive === true && !data.quotaExceeded && !db && sessionStorage.getItem('server_fallback') === 'true') {
-            console.info("[Firebase Auto-Recovery] Server's Firestore is active. Switching client back to Cloud DB Mode.");
-            sessionStorage.removeItem('firestore_fallback');
-            sessionStorage.removeItem('firestore_quota_exceeded');
-            sessionStorage.removeItem('server_fallback');
-            safeReload("server_recovery_triggered");
-            return;
           }
         })
         .catch(err => console.warn('Error fetching metadata:', err));
@@ -126,15 +102,16 @@ export function useSystemMetadata() {
       const customEvent = e as CustomEvent;
       if (customEvent.detail && customEvent.detail.type === 'metadata') {
         const data = customEvent.detail.data;
+        const isManualLocal = typeof window !== 'undefined' && sessionStorage.getItem('manual_local_mode') === 'true';
+
         if (data && data.firebaseActive !== undefined) {
-          setIsCloudActive(!!data.firebaseActive && !isLocalFallbackActive());
+          setIsCloudActive(!!data.firebaseActive && !data.quotaExceeded && !isManualLocal);
         }
 
         if (data && data.lastDataUpdate) {
           try {
             const timestamp = new Date(data.lastDataUpdate).toISOString();
-            const serverCloudActive = data.firebaseActive !== false;
-            const isManualLocal = isLocalFallbackActive();
+            const serverCloudActive = data.firebaseActive !== false && !data.quotaExceeded;
 
             if (serverCloudActive && !isManualLocal) {
               storage.setItem('aw_pharmacy_last_update', timestamp);
@@ -161,70 +138,25 @@ export function useSystemMetadata() {
     };
     window.addEventListener('sync-update', handleSyncUpdate);
 
-    let isDisposed = false;
-    let unsubscribe: (() => void) | null = null;
-    const stopFirestoreListener = () => {
-      if (unsubscribe) {
-        try { unsubscribe(); } catch {}
-        unsubscribe = null;
-      }
-    };
-
     const handleFallbackActivated = () => {
       setIsCloudActive(false);
-      stopFirestoreListener();
+    };
+    const handleCloudRecovered = () => {
+      const isManualLocal = typeof window !== 'undefined' && sessionStorage.getItem('manual_local_mode') === 'true';
+      if (!isManualLocal) {
+        setIsCloudActive(true);
+      }
     };
     window.addEventListener('firestore-fallback-activated', handleFallbackActivated);
-
-    const startMetadataListener = async () => {
-      if (!db || isLocalFallbackActive()) return;
-      const cloudAvailable = await ensureCloudAvailabilityChecked();
-      if (isDisposed || !cloudAvailable || !db || isLocalFallbackActive()) return;
-
-      const metaRef = doc(db, 'system', 'metadata');
-      unsubscribe = onSnapshot(metaRef, (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data({ serverTimestamps: 'estimate' });
-          if (data.lastDataUpdate) {
-            try {
-              const dateObj = (data.lastDataUpdate as any).toDate ? data.lastDataUpdate.toDate() : new Date(data.lastDataUpdate);
-              const timestamp = dateObj.toISOString();
-              
-              storage.setItem('aw_pharmacy_last_update', timestamp);
-              setLastUpdate(timestamp);
-            } catch (e) {
-              console.error('Error parsing metadata timestamp:', e);
-            }
-          }
-          if (data.isMesaieedHidden !== undefined) {
-            const hidden = !!data.isMesaieedHidden;
-            if (storage.getItem('aw_pharmacy_hide_mesaieed') !== (hidden ? 'true' : 'false')) {
-              storage.setItem('aw_pharmacy_hide_mesaieed', hidden ? 'true' : 'false');
-              setIsMesaieedHidden(hidden);
-            }
-          }
-        }
-      }, (err) => {
-        console.warn('Metadata listener error:', err);
-        if (isFallbackFirestoreError(err)) {
-          console.warn("[Firestore Auto-Fallback] Metadata listener triggered local fallback:", err.message);
-          setIsCloudActive(false);
-          activateLocalFallback("client_metadata_fallback", isQuotaExceededError(err));
-          stopFirestoreListener();
-        }
-      });
-    };
-
-    startMetadataListener();
+    window.addEventListener('firestore-cloud-recovered', handleCloudRecovered);
 
     return () => {
-      isDisposed = true;
       window.removeEventListener('local-storage-update', handleLocalUpdate);
       window.removeEventListener('sync-update', handleSyncUpdate);
       window.removeEventListener('firestore-fallback-activated', handleFallbackActivated);
-      stopFirestoreListener();
+      window.removeEventListener('firestore-cloud-recovered', handleCloudRecovered);
     };
-  }, [db]);
+  }, []);
 
   return { lastUpdate, isMesaieedHidden, setMesaieedHidden, isCloudActive };
 }

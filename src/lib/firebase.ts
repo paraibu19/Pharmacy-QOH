@@ -1,6 +1,6 @@
 import { initializeApp, getApp, getApps } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { initializeFirestore, doc, getDoc, setLogLevel } from 'firebase/firestore';
+import { initializeFirestore, doc, getDocFromServer, setLogLevel } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { storage, sessionStorage } from './storage';
 
@@ -101,6 +101,30 @@ export function activateLocalFallback(reason: string, isQuota = false): void {
   }
 }
 
+export function clearLocalFallback(): void {
+  fallbackDispatched = false;
+  if (db) {
+    cloudCheckConfirmed = true;
+  }
+  if (typeof window === 'undefined') return;
+  try {
+    const hadFallback =
+      sessionStorage.getItem('firestore_fallback') === 'true' ||
+      sessionStorage.getItem('firestore_quota_exceeded') === 'true' ||
+      sessionStorage.getItem('server_fallback') === 'true';
+
+    sessionStorage.removeItem('firestore_fallback');
+    sessionStorage.removeItem('firestore_quota_exceeded');
+    sessionStorage.removeItem('server_fallback');
+
+    if (hadFallback) {
+      window.dispatchEvent(new CustomEvent('firestore-cloud-recovered'));
+    }
+  } catch (e) {
+    console.warn('Failed to clear local fallback:', e);
+  }
+}
+
 /**
  * Checks /api/system/metadata before allowing browser Firestore listeners/queries
  * so a newly opened tab doesn't fire doomed Firestore requests when the server
@@ -158,7 +182,7 @@ async function testConnection() {
 
   try {
     // Attempt to fetch from server with a timeout to prevent hanging when offline/exhausted
-    const connectionPromise = getDoc(doc(db, 'system', 'metadata'));
+    const connectionPromise = getDocFromServer(doc(db, 'system', 'metadata'));
     const timeoutPromise = new Promise<never>((_, reject) => 
       setTimeout(() => reject(new Error('Connection timeout - Firestore service took too long to respond')), 4500)
     );
